@@ -40,11 +40,11 @@
 
 ### M2: `kFSW` Core `PartModule`, Raw Controls & MVP Terminal
 - **Deliverables:**
-  - `ModuleKFSWCore` `PartModule` (strict `OnLoad` cache vs `OnStart` Flight init) + ModuleManager patch adding it to stock probe cores/pods.
-  - `KFSWExecutive` `KSPAddon` + `ApplicationLauncher` toolbar button.
-  - Telemetry sampler (`Planetarium.Zup.WorldToLocal`, `Orbit.pos`/`vel`, `ang_vel_body = (-w.y, -w.x, -w.z)`) + buffered `OnFlyByWire` raw control injector + `sas_mode` support.
-  - MVP IMGUI Terminal window (namespaced window IDs, strict `InputLockManager` cleanup on focus-loss/`onHideUI`/`onGameSceneLoadRequested`), Layer 1 executive commands (`STATUS`, `LOAD`, `RELOAD`, `HALT`, `REBOOT`, `ABORT`, `FUEL`, `HELP`), and debounced file-watcher hot-reload.
-  - Minimal raw `no_std` Rust/WAT test fixture `.wasm` (decoupled from M3's `kRust` SDK) to verify telemetry & controls on the launchpad.
+  - `ModuleKFSWCore` `PartModule` (strict `OnLoad` cache vs `OnStart` Flight init, 0 EC/s when `IDLE`, VAB `bootFile` selector & auto-reload on Revert) + ModuleManager patch adding it to stock probe cores/pods.
+  - `KFSWExecutive` `KSPAddon` + `ApplicationLauncher` toolbar button (with red fault tint + `ScreenMessage` alert on `FAULTED`/`BROWNOUT`/`OUT_OF_FUEL`).
+  - Telemetry sampler (`Planetarium.Zup.WorldToLocal`, `Orbit.pos`/`vel`, `ang_vel_body = (-w.y, -w.x, -w.z)`, `steering_error_rad`) + buffered `OnFlyByWire` raw control injector + `sas_mode` support.
+  - MVP IMGUI Terminal window (namespaced window IDs, strict `InputLockManager` cleanup on focus-loss/`onHideUI`/`onGameSceneLoadRequested`), compact collapsible **Flight Strip** (`host_set_status`, fuel %, `HALT`/`ABORT`/`RELOAD`), Layer 1 executive & inspection commands (`STATUS`, `LOAD`, `RELOAD`, `HALT`, `REBOOT`, `ABORT`, `FUEL`, `PARTS`, `INSPECT`, `TLM`, `HELP`), user-configurable external `Archive` directory (point directly at Cargo `target/`), and debounced file-watcher hot-reload.
+  - Precompiled starter `.wasm` fixtures in `GameData/kFSW/FlightSoftware/` (decoupled from M3's `kRust` SDK) to verify telemetry & controls on the launchpad in 60 seconds.
 - **Verification (`C:\KSP_Dev`):**
   - Load test fixture `.wasm` on launchpad, empirically verify FRD pitch/yaw/roll/RCS translation signs and `attitude_eci` both below and above 100 km, verify `Space` in terminal does not stage rocket, test `ABORT` fallback while guest is trapped in infinite loop, hot-reload `.wasm` mid-flight.
 
@@ -58,8 +58,8 @@
 
 ### M4: Rocket & Probe Cooked Steering Manager
 - **Deliverables:**
-  - `CookedSteeringController`: `ITorqueProvider` torque aggregation (reaction wheels, RCS, engine gimbals), `vessel.MOI` inertia tracking, cascaded attitude/angular-rate PID, SAS override arbitration.
-  - `kRust` steering helpers (`steer_heading_pitch`, `steer_prograde`, `steer_retrograde`, `steer_target`).
+  - `CookedSteeringController`: `ITorqueProvider` torque aggregation (reaction wheels, RCS, engine gimbals), `vessel.MOI` inertia tracking, cascaded attitude/angular-rate PID, SAS override arbitration, and `TelemetryFrame.steering_error_rad` feedback.
+  - `kRust` steering helpers (`steer_heading_pitch`, `steer_srf_prograde`, `steer_orb_prograde`, `steer_srf_retrograde`, `steer_orb_retrograde`, `steer_target`).
 - **Verification (`C:\KSP_Dev`):**
   - Automated Kerbin orbit insertion across nimble probe and heavy multistage launcher with zero wild oscillation. *(Aerodynamic spaceplane control-surface tuning is deferred to M7 to keep M4 focused.)*
 
@@ -80,8 +80,9 @@
 
 ### M7: Career Tiers, CommNet, Power Draw, Aero Steering, Lifecycle Hardening & Cross-Platform
 - **Deliverables:**
-  - Tiered `ModuleKFSWCore` Career parts (Tier 1/2/3 Flash volume, `fuelPerTick`, and `capabilities` bitmask enforced at load-time & runtime, plus `UnlockAllCapabilities` difficulty toggle that unlocks capability gating only).
-  - `ModuleKFSWCore` ElectricCharge draw & brownout/recovery behavior.
+  - Tiered `ModuleKFSWCore` Career parts (Tier 1/2/3 Flash 512 KiB / 2 MiB / 8 MiB, `fuelPerTick`, `COOKED_STEERING` at Tier 1, `CUSTOM_GUI` ungated, `capabilities` bitmask enforced at load-time & runtime, plus `UnlockAllCapabilities` difficulty toggle that unlocks capability gating only).
+  - Career building-unlock guards (`vessel.patchedConicSolver != null` and `GameVariables.Instance.UnlockedFlightPlanning`).
+  - `ModuleKFSWCore` ElectricCharge draw (`0 EC/s` when `IDLE`) & brownout/recovery behavior.
   - CommNet signal/blackout enforcement for `Archive` & radio IPC.
   - `host_addon_call` extension registry.
   - Aerodynamic control-surface torque/steering pass for spaceplanes & atmospheric planes.
@@ -90,7 +91,7 @@
 
 ### M8 (Stretch Goal 1): User-Programmable Custom GUIs & Live Telemetry Plots
 - **Deliverables:**
-  - Retained-mode `host_gui_*` widget tree renderer in `kFSW` (Windows, Labels, Buttons, Sliders, Toggles, TextInputs, H/V Groups) with per-window event queues.
+  - Retained-mode `host_gui_*` widget tree renderer in `kFSW` (Windows, Labels, Buttons, Sliders, Toggles, TextInputs sharing the terminal's `InputLockManager` focus guard, H/V Groups) with per-window event queues including `WINDOW_CLOSED`.
   - `host_plot_*` ring-buffer + `Texture2D` rasterizer at 10–20 Hz.
   - `kRust` `GuiWindow` / `GuiWidget` / `Plot` RAII wrappers + example ascent dashboard.
 - **Verification (`C:\KSP_Dev`):**
@@ -99,6 +100,6 @@
 ### M9 (Stretch Goal 2): Cosmic Radiation Bit-Flips (SEU) & Multi-CPU TMR Voting
 - **Deliverables:**
   - Toggleable `SimulateCosmicSEU` difficulty setting (off by default) injecting periodic linear-memory bit-flips / transient faults into `wasmi` instances.
-  - 3-CPU TMR Voting Group arbitration (2-of-3 majority vote on `ControlCommand`, automatic divergence detection, and corrupted-CPU scrub/reboot).
+  - 3-CPU TMR Voting Group arbitration: 2-of-3 majority vote on `ControlCommand`, quorum-deduplicated side-effecting host imports (preventing 3× duplicate nodes/events/logs), and peer state-copy scrub (`kfsw_save_state` from healthy peer → `kfsw_load_state` into scrubbed CPU).
 - **Verification (`C:\KSP_Dev`):**
-  - Inject a forced bit-flip into 1 of 3 linked CPUs mid-ascent; verify the 2 healthy CPUs outvote it with zero attitude glitch and the faulted CPU automatically scrubs and rejoins the voting group.
+  - Inject a forced bit-flip into 1 of 3 linked CPUs mid-ascent; verify the 2 healthy CPUs outvote it with zero attitude glitch, side-effecting imports execute once, and the faulted CPU automatically scrubs to the peers' current flight phase and rejoins the voting group.

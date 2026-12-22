@@ -18,6 +18,8 @@ src/kRust/
     └── krust-examples/         (Reference missions: gravity_turn, mun_transfer, gui_dashboard)
 ```
 
+> **Compact `.wasm` Release Profile:** Starter templates ship with `[profile.release]` tuned for small flight binaries (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`) so default `std` + `serde_json` programs comfortably fit within Tier 1's 512 KiB Flash quota.
+
 ---
 
 ## 2. Primary Paradigm: Explicit Cyclic State Machine (Style 2)
@@ -117,7 +119,8 @@ self.executor.poll(tlm, cmd);
 ```
 
 ### Memory Safety & Semantics of `Executor::poll`
-- **Scoped TLS Context (Zero Aliasing UB):** `Executor::poll(tlm, cmd)` exclusively borrows `cmd: &mut ControlCommand` for the duration of the poll and installs a drop-guarded TLS cell (`Cell<*const TelemetryFrame>`, `Cell<*mut ControlCommand>`) that is cleared on exit/unwind. Helpers (`wait_until`, `sleep_ut`, `with_cmd`) access this cell strictly inside `poll()`; calling `with_cmd` outside an active `Executor::poll` panics immediately with a clear diagnostic.
+- **Scoped TLS Context (Zero Aliasing UB):** `Executor::poll(tlm, cmd)` exclusively borrows `cmd: &mut ControlCommand` for the duration of the poll and installs a drop-guarded TLS cell (`Cell<*const TelemetryFrame>`, `Cell<*mut ControlCommand>`) that is cleared on exit/unwind. Helpers (`wait_until`, `wait_for_duration`, `sleep_ut`, `sleep_met`, `with_cmd`) access this cell strictly inside `poll()`; calling `with_cmd` outside an active `Executor::poll` panics immediately with a clear diagnostic.
+- **Combinators:** `wait_for_duration(seconds, predicate)` waits until `predicate(tlm)` remains continuously true for `seconds` of `tlm.ut` (resetting its internal timer whenever `predicate` becomes false — ideal for fault/tumble watchdogs without manual deadline bookkeeping!).
 - **Clock Source:** `sleep_ut(seconds)` compares against `tlm.ut` (Universal Time, monotonic across physics ticks and warp). `sleep_met(seconds)` is also provided for mission-elapsed timing.
 - **Explicit Persistence Boundary:** Rust `async` generator futures are opaque and not serializable across quicksave/recompile. Keep mission-critical phase/target state in `Self::State` and re-spawn background `async` helpers (like auto-stagers or watchdogs) in `restore()`.
 
@@ -140,7 +143,7 @@ This example combines every core `kRust` feature in one flight binary: an explic
 
 ```rust
 use krust::prelude::*;
-use krust::task::{Executor, sleep_ut, wait_until, with_cmd};
+use krust::task::{Executor, sleep_ut, wait_for_duration, wait_until, with_cmd};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize)]
@@ -166,8 +169,9 @@ pub struct AscentComputer {
 
 impl AscentComputer {
     fn spawn_background_tasks(executor: &mut Executor) {
-        // 1. Concurrent async auto-stager
+        // 1. Concurrent async auto-stager (waits until after liftoff & clamp release)
         executor.spawn(async {
+            wait_until(|tlm| tlm.situation != Situation::Prelaunch && tlm.met > 2.0).await;
             loop {
                 wait_until(|tlm| {
                     tlm.flags.contains(TlmFlags::FLAMEOUT_DETECTED) || tlm.max_thrust < 1.0
@@ -177,17 +181,13 @@ impl AscentComputer {
             }
         });
 
-        // 2. Concurrent async tumble watchdog (aborts if off-course > 35 deg for 2s)
+        // 2. Concurrent async tumble watchdog (fires stock abort if steering error > 35 deg for 2s)
         executor.spawn(async {
-            loop {
-                wait_until(|tlm| tlm.altitude_asl > 1_000.0 && tlm.steering_error_deg() > 35.0).await;
-                let deadline = current_ut() + 2.0;
-                wait_until(|tlm| tlm.steering_error_deg() < 20.0 || tlm.ut >= deadline).await;
-                if current_ut() >= deadline {
-                    with_cmd(|cmd| cmd.trigger_abort());
-                    break;
-                }
-            }
+            let max_err_rad = 35.0_f64.to_radians();
+            wait_for_duration(2.0, move |tlm| {
+                tlm.altitude_asl > 1_000.0 && tlm.steering_error_rad > max_err_rad
+            }).await;
+            with_cmd(|cmd| cmd.trigger_stock_abort());
         });
     }
 }
@@ -226,33 +226,40 @@ impl FlightSoftware for AscentComputer {
     fn tick(&mut self, ctx: &mut FlightContext, tlm: &TelemetryFrame, cmd: &mut ControlCommand) {
         match self.state.phase {
             Phase::Prelaunch => {
+                ctx.set_status("PRELAUNCH: Igniting");
                 cmd.set_throttle(1.0);
                 cmd.trigger_stage();
                 self.state.phase = Phase::Ascent;
             }
             Phase::Ascent => {
-                let pitch_deg = (90.0 * (1.0 - (tlm.altitude_asl / 45_000.0).clamp(0.0, 1.0)).powf(0.65)).max(5.0);
-                let heading_rad = (90.0_f64 - self.state.target_inc_rad.to_degrees()).to_radians();
-                cmd.steer_heading_pitch(heading_rad, pitch_deg.to_radians(), tlm);
+                let pitch_rad = (core::f64::consts::FRAC_PI_2
+                    * (1.0 - (tlm.altitude_asl / 45_000.0).clamp(0.0, 1.0)).powf(0.65))
+                    .max(5.0_f64.to_radians());
+                let heading_rad = core::f64::consts::FRAC_PI_2 - self.state.target_inc_rad;
+                cmd.steer_heading_pitch(heading_rad, pitch_rad, tlm);
                 cmd.set_throttle(1.0);
+                ctx.set_status(format_args!("ASCENT | Ap {:.1} km", tlm.apoapsis / 1000.0));
                 if tlm.apoapsis >= self.state.target_ap_m {
                     cmd.set_throttle(0.0);
                     self.state.phase = Phase::CoastToAp;
                 }
             }
             Phase::CoastToAp => {
-                cmd.steer_prograde(tlm);
+                cmd.steer_orb_prograde(tlm);
                 cmd.set_throttle(0.0);
+                ctx.set_status(format_args!("COAST | T-Ap {:.1}s", tlm.time_to_ap));
                 if tlm.time_to_ap < 15.0 {
                     self.state.phase = Phase::Circularize;
                 }
             }
             Phase::Circularize => {
-                cmd.steer_prograde(tlm);
+                cmd.steer_orb_prograde(tlm);
                 cmd.set_throttle(1.0);
+                ctx.set_status(format_args!("CIRC | Pe {:.1} km", tlm.periapsis / 1000.0));
                 if tlm.periapsis >= self.state.target_ap_m - 2_000.0 {
                     cmd.set_throttle(0.0);
                     ctx.hud("Orbit achieved!", 5.0);
+                    ctx.set_status("ORBIT ACHIEVED");
                     self.state.phase = Phase::Orbit;
                 }
             }
@@ -296,18 +303,18 @@ struct AscentUi {
 }
 
 impl AscentUi {
-    fn create(ctx: &mut FlightContext, init_ap_km: f64) -> Self {
-        let win = ctx.gui().window("Ascent Guidance", 320.0, 260.0);
-        let ap_slider = win.add_slider("Target Ap (km)", 75.0, 250.0, init_ap_km);
-        let abort_btn = win.add_button("Trigger Abort");
-        let alt_plot = win.add_plot("Altitude (km)", 300, 0.0, 100.0, false);
-        Self { win, ap_slider, abort_btn, alt_plot }
+    fn create(ctx: &mut FlightContext, init_ap_km: f64) -> Result<Self, AbiError> {
+        let win = ctx.gui().window("Ascent Guidance", 320.0, 260.0)?;
+        let ap_slider = win.add_slider("Target Ap (km)", 75.0, 250.0, init_ap_km)?;
+        let abort_btn = win.add_button("Trigger Abort")?;
+        let alt_plot = win.add_plot("Altitude (km)", 300, 0.0, 100.0, false)?;
+        Ok(Self { win, ap_slider, abort_btn, alt_plot })
     }
 }
 
 pub struct DashboardRocket {
     state: AscentState,
-    ui: AscentUi, // Stored on Self so RAII handles stay alive & visible!
+    ui: Option<AscentUi>, // Stored on Self so RAII handles stay alive & visible!
 }
 
 #[krust::app]
@@ -316,23 +323,32 @@ impl FlightSoftware for DashboardRocket {
 
     fn init(ctx: &mut FlightContext) -> Self {
         let state = AscentState::default();
-        let ui = AscentUi::create(ctx, state.target_ap_m / 1000.0);
+        let ui = AscentUi::create(ctx, state.target_ap_m / 1000.0).ok();
         Self { state, ui }
     }
 
     fn tick(&mut self, _ctx: &mut FlightContext, tlm: &TelemetryFrame, cmd: &mut ControlCommand) {
-        // 1. Drain widget interactions from the on-screen window
-        for ev in self.ui.win.poll_events() {
-            if ev.widget == self.ui.ap_slider {
-                self.state.target_ap_m = ev.value_f64 * 1000.0;
-            } else if ev.widget == self.ui.abort_btn {
-                cmd.trigger_abort();
+        if let Some(ui) = &mut self.ui {
+            // 1. Drain widget interactions from the on-screen window
+            let mut closed = false;
+            for ev in ui.win.poll_events() {
+                if ev.kind == GuiEventKind::WindowClosed {
+                    closed = true;
+                } else if ev.widget == ui.ap_slider {
+                    self.state.target_ap_m = ev.value_f64 * 1000.0;
+                } else if ev.widget == ui.abort_btn {
+                    cmd.trigger_stock_abort();
+                }
             }
-        }
+            if closed {
+                self.ui = None; // Drops RAII handles cleanly
+                return;
+            }
 
-        // 2. Push 10 Hz live altitude samples to the plot
-        if tlm.tick_count % 5 == 0 {
-            self.ui.alt_plot.push(0, tlm.met, tlm.altitude_asl / 1000.0);
+            // 2. Push 10 Hz live altitude samples to the plot
+            if tlm.tick_count % 5 == 0 {
+                let _ = ui.alt_plot.push(0, tlm.met, tlm.altitude_asl / 1000.0);
+            }
         }
 
         // 3. Run normal guidance using self.state.target_ap_m ...
@@ -342,7 +358,7 @@ impl FlightSoftware for DashboardRocket {
 
     fn restore(ctx: &mut FlightContext, state: Self::State) -> Self {
         // Recreate the GUI window on F9 quickload / hot-reload using the saved target!
-        let ui = AscentUi::create(ctx, state.target_ap_m / 1000.0);
+        let ui = AscentUi::create(ctx, state.target_ap_m / 1000.0).ok();
         Self { state, ui }
     }
 }

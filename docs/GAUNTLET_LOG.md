@@ -51,3 +51,21 @@ A fresh, independent Red-Team Spec Critic reviewed all four Pass 2 draft documen
 | **22** | Hard-pinned `wasmi` `v2.0.5` version string. | Specified latest stable register-machine `wasmi` release verified against crates.io at M1 (`ARCHITECTURE.md` §2.1, `ROADMAP.md` M1). |
 | **23** | Layout verification of `TelemetryFrame` (`416` B) & `ControlCommand` (`112` B). | Re-verified after Pass 4 field updates (`main_body_id`/`target_type`/`body_rot_angle`, `sas_mode`/`_pad0`): both remain exact `416` B and `112` B, align `8`, zero implicit padding. |
 | **24** | Single-thread / non-reentrancy invariant on `KwasmInstance`. | Added explicit invariant and `KWASM_REENTRANT` status code (`ARCHITECTURE.md` §3.3, `KWASM_ABI.md` §2.2, §6). |
+
+---
+
+## Pass 5: Player & Rust DX Outsider Critic Review (9/9 Resolved)
+
+A second independent critic (persona: veteran KSP + kOS player & intermediate Rust developer) audited the finalized specs for Career balance, onboarding friction, SDK ergonomics, and QoL. All 9 findings were resolved:
+
+| # | Severity | Issue Identified | Resolution Applied |
+| :---: | :---: | :--- | :--- |
+| **25** | HIGH | Tier 1 Flash (64 KiB) cannot fit default `std` + `serde_json` Rust `.wasm` binaries (~150–400 KiB). | Increased Flash tiers to **512 KiB / 2 MiB / 8 MiB** and documented size-optimized `[profile.release]` (`ARCHITECTURE.md` §8.1, `KRUST_SDK.md` §1). |
+| **26** | HIGH | Gating `COOKED_STEERING` at Tier 2 and `CUSTOM_GUI` at Tier 3 hurts early Career fun and QoL. | Moved `COOKED_STEERING` to Tier 1 and made `CUSTOM_GUI` ungated across all tiers (`ARCHITECTURE.md` §8.1, `ROADMAP.md` M7). |
+| **27** | HIGH | Phantom APIs & footguns in `KRUST_SDK.md` Example 1 (`steering_error_deg()`, `current_ut()`, ambiguous `steer_prograde`, `trigger_abort()` vs `on_abort()`, launch clamp staging). | Added `steering_error_rad: f64` at `TelemetryFrame` offset 408, added `wait_for_duration(...)`, split `steer_srf_prograde` / `steer_orb_prograde`, renamed `trigger_stock_abort()`, and guarded prelaunch staging (`KWASM_ABI.md` §4.2, `KRUST_SDK.md` §4 & §6). |
+| **28** | HIGH | Onboarding friction: manual `.wasm` copy to `GameData`, `bootFile` deferred until M6. | Made `Archive` configurable to any host directory (e.g., Cargo `target/`), added precompiled starter `.wasm` fixtures, and pulled `bootFile` / Revert auto-reload forward to M2 (`ARCHITECTURE.md` §8, `ROADMAP.md` M2). |
+| **29** | MEDIUM | Silent faults when terminal is closed & no compact status HUD before M8. | Added red `ScreenMessage` fault banner + red toolbar tint + compact collapsible Flight Strip (`host_set_status`) in M2 (`ARCHITECTURE.md` §9.1, `KWASM_ABI.md` §5.1). |
+| **30** | MEDIUM | Missing Layer 1 inspection commands to discover KSP `PartModule` field/event string names without compiling a `.wasm`. | Added `PARTS [filter]`, `INSPECT <part_idx>`, and `TLM` Layer 1 terminal commands (`ARCHITECTURE.md` §6, `ROADMAP.md` M2). |
+| **31** | MEDIUM | Career `patchedConicSolver == null` before Tracking Station Lv2 & idle multi-pod EC drain. | Guarded `patchedConicSolver` / `UnlockedFlightPlanning` (`ERR_UNSUPPORTED`) and set `IDLE` EC draw to `0 EC/s` (`ARCHITECTURE.md` §4.1, `KWASM_ABI.md` §5.4). |
+| **32** | MEDIUM | M9 TMR voting: 3× duplicate side-effecting host imports & `kfsw_init()` scrub desyncing phase back to `Prelaunch`. | Specified quorum-deduplicated side effects and peer state-copy scrub (`kfsw_save_state` → `kfsw_load_state`) (`ARCHITECTURE.md` §9.3, `ROADMAP.md` M9). |
+| **33** | LOW | M8 `TEXT_INPUT` widgets need `InputLockManager` focus guard & `WINDOW_CLOSED` handling. | Shared terminal's `InputLockManager` guard across `TEXT_INPUT`, added `WINDOW_CLOSED` event, and updated Example 2 to return `Result` (`ARCHITECTURE.md` §9.2, `KWASM_ABI.md` §4.4, `KRUST_SDK.md` §6). |

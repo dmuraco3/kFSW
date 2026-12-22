@@ -114,7 +114,7 @@ Unity/Mono on KSP 1.12.5 does **not** add `GameData/kFSW/Plugins/x86_64/` to the
   - Virtual flash storage directory (`Flash` volume) + shared `Archive` access.
   - Per-CPU terminal ring buffer & command dispatcher.
   - Per-CPU `CookedSteeringController`.
-  - Configurable ElectricCharge power draw (`ecPerSecond`, default `0.05 EC/s`; transitions to `BROWNOUT` if vessel EC hits `0`, resuming automatically when power returns).
+  - Configurable ElectricCharge power draw (`ecPerSecond`, default `0.05 EC/s` while `RUNNING`/`PAUSED`, **`0 EC/s` while `IDLE`** so multi-pod craft do not silently drain batteries; transitions to `BROWNOUT` if vessel EC hits `0`, resuming automatically when power returns; includes a VAB toggle to disable unused cores).
   - Buffered `ControlCommand` applied during `OnFlyByWire`.
 
 ### 4.2 50 Hz `FixedUpdate()` Execution Order
@@ -205,6 +205,9 @@ Handled directly in C# by `ModuleKFSWCore` regardless of guest VM state:
   2. If the guest returns `ABORT_HANDLED (1)`, the guest takes over abort guidance (e.g., launch escape tower / RTLS).
   3. If the guest is `FAULTED`, traps, runs out of fuel, or returns `ABORT_UNHANDLED (0)`, the host immediately fires KSP's stock `KSPActionGroup.Abort` and cuts throttle to `0`.
 - `FUEL [budget]` — Inspects or overrides per-tick fuel budget.
+- `PARTS [filter]` — Lists parts on the current vessel (index, name, tag, stage) for quick discovery without compiling a `.wasm`.
+- `INSPECT <part_idx>` — Prints all `PartModule` names, `BaseField`s, `BaseEvent`s, and `BaseAction`s on a part (replaces kOS's REPL for discovering KSP reflection string names).
+- `TLM` — Prints a formatted live snapshot of key `TelemetryFrame` fields (altitude, orbit, velocity, attitude, mass, thrust, stage).
 - `HELP [cmd]` — Lists both Layer 1 host commands and Layer 2 guest commands (with typed signatures & descriptions).
 
 ### Layer 2: Extensible Guest Telecommands (`#[krust::commands]`)
@@ -239,9 +242,9 @@ KSP invokes `PartModule.OnLoad(ConfigNode)` during game startup on **part prefab
 ## 8. Multi-CPU, Virtual Flash Storage, IPC & AddOn Bridge
 
 - **Virtual Storage:**
-  - `Archive` (`GameData/kFSW/FlightSoftware/` or `<SaveDir>/kFSW/Archive/`): Shared host filesystem accessible from all CPUs (gated by CommNet connection if CommNet realism mode is enabled).
-  - `Flash` (per-CPU volume): Local non-volatile storage persisted per `ModuleKFSWCore` (always accessible regardless of CommNet blackout), with configurable byte quota (default 256 KiB).
-  - Boot files: Configurable per part in VAB/SPH (`bootFile`) so vessels auto-load on launchpad.
+  - `Archive`: Defaults to `GameData/kFSW/FlightSoftware/` (pre-populated with 2–3 precompiled example `.wasm` binaries for 60-second out-of-the-box testing), and is **user-configurable to any directory on disk** in `kFSW` settings (so developers can point `Archive` straight at Cargo's `target/wasm32-unknown-unknown/release/` folder for zero-copy hot-reload!). Gated by CommNet connection if CommNet realism mode is enabled.
+  - `Flash` (per-CPU volume): Local non-volatile storage persisted per `ModuleKFSWCore` (always accessible regardless of CommNet blackout), with tiered byte quotas (512 KiB / 2 MiB / 8 MiB).
+  - Boot files: Configurable per part in VAB/SPH (`bootFile`), plus optional "auto-reload last program on Revert to Launch" so tuning ascent scripts doesn't require re-typing `LOAD` every launch.
 - **Inter-CPU Messaging (IPC):**
   - Each `ModuleKFSWCore` has a `cpuTag` (e.g., `"booster"`, `"upper_stage"`).
   - Bounded FIFO message queues (`host_ipc_send`/`recv`) work across CPUs on the same vessel (wired bus) and across loaded vessels within physics range (radio bus, optionally CommNet-gated).
@@ -250,17 +253,18 @@ KSP invokes `PartModule.OnLoad(ConfigNode)` during game startup on **part prefab
   - Extensible `host_addon_call(addon_id, op_id, ...)` hook for future third-party mod bridges (FAR, RealFuels, Trajectories, AGX).
 
 ### 8.1 Career Progression & Computer Tiers
-To fit naturally into KSP Career & Science modes, `ModuleKFSWCore` supports **tiered avionics parts** configured in `.cfg` files across three hardware axes:
+To fit naturally into KSP Career & Science modes, `ModuleKFSWCore` supports **tiered avionics parts** configured in `.cfg` files across three hardware axes (with Flash quotas sized realistically for compiled Rust `std` `.wasm` binaries using size-optimized release profiles):
 
 | Tier | Tech Node (Target) | Flash Volume | Fuel / Tick (`50 Hz`) | Hardware Capabilities (`capabilities` bitmask) |
 | :---: | :--- | :---: | :---: | :--- |
-| **Tier 1** *(Early Flight Computer)* | Flight Control / Electrics | 64 KiB | ~100k | `RAW_CONTROL`, basic telemetry, staging, terminal/telecommands, local `Flash` |
-| **Tier 2** *(Guidance Computer)* | Precision Eng. / Automation | 256 KiB | ~500k | Adds `COOKED_STEERING`, `ORBIT_SOLVER`, `MANEUVER_NODES`, `TIMEWARP`, `PART_REFLECTION` |
-| **Tier 3** *(Deep-Space Avionics Core)* | Large Probes / Unmanned Tech | 1 MiB | ~2M+ | Adds `IPC_RADIO`, `CUSTOM_GUI`, `TMR_VOTING` (stretch), ultra-low power & mass |
+| **Tier 1** *(Early Flight Computer)* | Flight Control / Electrics | 512 KiB | ~100k | `RAW_CONTROL`, **`COOKED_STEERING`**, basic telemetry, staging, terminal/telecommands, local `Flash` |
+| **Tier 2** *(Guidance Computer)* | Precision Eng. / Automation | 2 MiB | ~500k | Adds `ORBIT_SOLVER`, `MANEUVER_NODES`, `TIMEWARP`, `PART_REFLECTION` |
+| **Tier 3** *(Deep-Space Avionics Core)* | Large Probes / Unmanned Tech | 8 MiB | ~2M+ | Adds `IPC_RADIO`, `TMR_VOTING` (stretch), ultra-low power & mass |
 
+- **QoL Never Gated:** **`CUSTOM_GUI` & live telemetry plots (M8) are never tech-gated** — player visualization/dashboards work on all tiers.
 - **Enforcement:**
   - **Load-Time Import Inspection:** On `LOAD`, `kWASM` inspects the `.wasm` module's import table before calling `kfsw_init` and rejects binaries requiring unsupported capabilities with a clear diagnostic (e.g., *"Cannot load `mun_transfer.wasm`: requires `MANEUVER_NODES` (Tier 2+ CPU)"*).
-  - **Runtime Guard:** Calling a gated host import or control mode returns `ERR_CAPABILITY_UNSUPPORTED`.
+  - **Runtime Guard:** Calling a gated host import or control mode returns `ERR_CAPABILITY_UNSUPPORTED (-10)`.
 - **Settings Toggle (`UnlockAllCapabilities`):** A KSP Difficulty Settings toggle (default `false` in Career, `true` in Sandbox) disables **feature/capability gating only**, while **CPU speed (`fuelPerTick`) and Flash volume continue to scale with hardware tier** so upgrading avionics remains meaningful.
 
 ---
@@ -273,17 +277,22 @@ To fit naturally into KSP Career & Science modes, `ModuleKFSWCore` supports **ti
 - Scrollable monospace log ring buffer (color-coded by severity), command input bar with history (`Up`/`Down`), Tab-completion from the merged Layer 1 + Layer 2 manifest, and one-click **Reload `.wasm`** / **HALT** / **ABORT** buttons.
 - **Strict Input Locking:** Whenever the terminal text field has keyboard focus, applies `InputLockManager.SetControlLock(ControlTypes.ALL_SHIP_CONTROLS | ControlTypes.STAGING | ControlTypes.ACTIONS_ALL | ControlTypes.TIMEWARP, "kFSW_Terminal_" + id)`. Locks are cleared every frame when unfocused/hidden, AND unconditionally on `GameEvents.onHideUI` (`F2`), `GameEvents.onGameSceneLoadRequested`, `OnDisable()`, and `OnDestroy()`.
 - **File Watcher Hot-Reload:** Optional toggle polls the loaded `.wasm` file's last-write timestamp on the UI thread (debounced ~200 ms) and triggers `RELOAD --keep-state`.
+- **Compact Flight Strip & Fault Alerts:** A minimal collapsible status bar shows CPU state, loaded program, fuel % bar, the 1-line `ctx.set_status(...)` string, and `HALT`/`ABORT`/`RELOAD` buttons so players don't need the full terminal open during flight. On any `FAULTED`, `BROWNOUT`, or `OUT_OF_FUEL` transition, `kFSW` **always** emits a prominent red KSP `ScreenMessage` banner and tints the toolbar icon red even if the terminal is closed.
 
 ### 9.2 Stretch Goal: User-Programmable Custom GUIs & Live Telemetry Plots
 Architected upfront as a **retained-mode widget tree** over the handle ABI:
 - Guest creates a window (`host_gui_window_create`) and adds typed widgets (`Label`, `Button`, `Slider`, `Toggle`, `TextInput`, `HGroup`, `VGroup`, `Plot`) during `init()`/`restore()`, storing the RAII handles on `Self`.
-- Host renders the widget tree in `OnGUI` (IMGUI); user interactions are queued per-window and drained via `host_gui_poll_events(window_h, ...)` on `FixedUpdate`.
+- Host renders the widget tree in `OnGUI` (IMGUI); user interactions (including `WINDOW_CLOSED`) are queued per-window and drained via `host_gui_poll_events(window_h, ...)` on `FixedUpdate`.
+- **Shared Input Locking:** Focused `TextInput` widgets in custom GUIs share the exact same `InputLockManager` guard as the terminal so typing into a custom box can never accidentally stage or throttle the rocket.
 - **Live Telemetry Plots:** Guest creates a `Plot` handle with fixed capacity and pushes `(x, y)` samples (`host_plot_push_sample`). Host maintains a fixed ring buffer and rasterizes into a `Texture2D` (`SetPixels32` + `Apply(false)`) at 10–20 Hz — zero shaders, clean `GUI.Window` clipping, negligible CPU/GC cost.
 
 ### 9.3 Stretch Goal 2: Cosmic Radiation Bit-Flips (SEU) & Multi-CPU TMR Voting
 *(Scheduled after Custom GUIs & Live Plots)*
 - **Toggleable Realism Setting (`SimulateCosmicSEU`, default `false`):** Periodically injects Single-Event Upsets (flipping a random bit in a `wasmi` instance's linear memory or triggering a transient CPU fault), optionally scaled by altitude, radiation belts, or solar proximity.
-- **Triple Modular Redundancy (TMR) Voting Groups:** Players can link **3 `ModuleKFSWCore` parts** into a TMR Voting Group running the same `.wasm` binary on identical `TelemetryFrame` inputs. `kFSW` performs a **2-of-3 majority vote** on `ControlCommand` every tick; if one CPU diverges or traps due to a bit-flip, the other two outvote it cleanly while the host logs the SEU and automatically scrubs/reboots the corrupted CPU.
+- **Triple Modular Redundancy (TMR) Voting Groups:** Players can link **3 `ModuleKFSWCore` parts** into a TMR Voting Group running the same `.wasm` binary on identical `TelemetryFrame` inputs:
+  - **2-of-3 Majority Vote:** `kFSW` votes on `ControlCommand` every tick; if one CPU diverges or traps due to a bit-flip, the other two outvote it cleanly.
+  - **Quorum-Deduplicated Side Effects:** Side-effecting host imports (`host_node_create`, `host_module_do_event`, `host_fs_write`, `host_ipc_send`, `host_log`) are buffered across the 3 CPUs during the tick and executed **once** on 2-of-3 quorum agreement (preventing 3× duplicate nodes/events/logs).
+  - **Peer State-Copy Scrub:** When a corrupted CPU is detected, the host logs the SEU, recreates its `wasmi` store, and restores it by calling `kfsw_save_state()` on a healthy majority peer → `kfsw_load_state()` into the scrubbed CPU (instead of `kfsw_init()`, which would desync its flight phase back to `Prelaunch`).
 
 ---
 

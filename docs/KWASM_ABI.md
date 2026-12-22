@@ -39,6 +39,7 @@ Fallible host imports return `>= 0` (success or bytes/items written) or `< 0` (e
 | `-7` | `ERR_UNSUPPORTED` | Feature/AddOn not installed or unavailable in current game state |
 | `-8` | `ERR_PERMISSION_DENIED` | CPU lacks control authority or attempted restricted write |
 | `-9` | `ERR_INTERNAL` | Unexpected host exception or Rust panic caught at FFI boundary |
+| `-10` | `ERR_CAPABILITY_UNSUPPORTED` | CPU hardware tier lacks required capability bit (when Career capability gating is active) |
 
 ### 2.2 Native Engine Execution Status (`KwasmStatus`, `i32`)
 Returned by `kwasm_tick`, `kwasm_init`, `kwasm_on_command`, `kwasm_on_abort`, `kwasm_save_state`, `kwasm_load_state`:
@@ -147,7 +148,7 @@ All vectors follow the right-handed SI frames defined in [ARCHITECTURE.md](file:
 | `396` | `u32` | `situation` | `PRELAUNCH=0, LANDED=1, SPLASHED=2, FLYING=3, SUB_ORBITAL=4, ORBITING=5, ESCAPING=6, DOCKED=7` |
 | `400` | `u32` | `flags` | `BIT0=SAS_ON, BIT1=RCS_ON, BIT2=GEAR_ON, BIT3=BRAKES_ON, BIT4=LIGHTS_ON, BIT5=HAS_CONTROL_AUTH, BIT6=RESUMED_FROM_WARP, BIT7=FLAMEOUT_DETECTED` |
 | `404` | `u32` | `action_groups` | Bitmask of Custom01–Custom10 (`BIT0..BIT9`) |
-| `408` | `u64` | `_reserved` | Reserved (must be `0`) |
+| `408` | `f64` | `steering_error_rad` | Angular error between vessel attitude and active cooked-steering target, `rad` (`0.0` if cooked steering inactive) |
 
 **Total size:** `416` bytes (`416 % 8 == 0`, zero implicit padding).
 
@@ -236,7 +237,7 @@ typedef struct VesselBounds {
 typedef struct GuiEvent {
     uint64_t widget_h;       // offset 0
     double value_f64;        // offset 8
-    uint32_t event_type;     // offset 16 (0=CLICK, 1=VALUE_CHANGED, 2=TEXT_SUBMIT)
+    uint32_t event_type;     // offset 16 (0=CLICK, 1=VALUE_CHANGED, 2=TEXT_SUBMIT, 3=WINDOW_CLOSED)
     uint32_t text_len;       // offset 20 (call host_gui_widget_get_text to read UTF-8)
 } GuiEvent;
 ```
@@ -250,6 +251,7 @@ All host functions are imported from module `"env"`. Strings and byte slices are
 ### 5.1 Logging, HUD & Diagnostics
 - `host_log(level: u32, ptr: u32, len: u32) -> i32` (`0=TRACE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR`)
 - `host_hud_text(ptr: u32, len: u32, duration_s: f32, style: u32, rgba: u32) -> i32`
+- `host_set_status(ptr: u32, len: u32) -> i32` (sets the 1-line status string displayed on the compact Flight Strip)
 - `host_fuel_remaining() -> u64`
 
 ### 5.2 Handle Lifecycle
@@ -271,6 +273,7 @@ All host functions are imported from module `"env"`. Strings and byte slices are
 - `host_vessel_get_bounds(out_bounds_ptr: u32) -> i32` (writes `VesselBounds`)
 
 ### 5.4 Bodies, Terrain, Orbits, Conic Patches, Timewarp & Maneuver Nodes
+*(Note: In Career mode, `host_orbit_get_patch_*` and `host_node_*` guard `vessel.patchedConicSolver != null` and `GameVariables.Instance.UnlockedFlightPlanning`, returning `ERR_UNSUPPORTED` with a clear diagnostic before Tracking Station / Mission Control Level 2 are unlocked.)*
 - `host_body_current() -> u64` (returns owned `Body` handle)
 - `host_body_find(name_ptr: u32, name_len: u32) -> u64`
 - `host_body_get_info(body_h: u64, out_info_ptr: u32) -> i32` (writes `BodyInfo`)
