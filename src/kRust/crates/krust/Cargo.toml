@@ -1,0 +1,9 @@
+[package]
+name = "krust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust SDK for kFSW (Kerbal Flight Software) on kWASM"
+
+[lib]
+crate-type = ["rlib"]

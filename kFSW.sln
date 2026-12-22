@@ -1,0 +1,41 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{1A6B83FC-D3D1-4F7A-867D-7E2324CBB22E}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "kWASM", "src\kWASM\kWASM.csproj", "{AE3F6569-C8BD-4C0A-A75F-7D6437E100B4}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "kWASM.Tests", "src\kWASM.Tests\kWASM.Tests.csproj", "{6DB7C6C6-3656-4F0D-BB38-910FBDDA16A2}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "kFSW", "src\kFSW\kFSW.csproj", "{F445311F-34C5-4598-B132-0B8BC97F0F43}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{AE3F6569-C8BD-4C0A-A75F-7D6437E100B4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{AE3F6569-C8BD-4C0A-A75F-7D6437E100B4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{AE3F6569-C8BD-4C0A-A75F-7D6437E100B4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{AE3F6569-C8BD-4C0A-A75F-7D6437E100B4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{6DB7C6C6-3656-4F0D-BB38-910FBDDA16A2}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{6DB7C6C6-3656-4F0D-BB38-910FBDDA16A2}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{6DB7C6C6-3656-4F0D-BB38-910FBDDA16A2}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{6DB7C6C6-3656-4F0D-BB38-910FBDDA16A2}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F445311F-34C5-4598-B132-0B8BC97F0F43}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F445311F-34C5-4598-B132-0B8BC97F0F43}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F445311F-34C5-4598-B132-0B8BC97F0F43}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F445311F-34C5-4598-B132-0B8BC97F0F43}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{AE3F6569-C8BD-4C0A-A75F-7D6437E100B4} = {1A6B83FC-D3D1-4F7A-867D-7E2324CBB22E}
+		{6DB7C6C6-3656-4F0D-BB38-910FBDDA16A2} = {1A6B83FC-D3D1-4F7A-867D-7E2324CBB22E}
+		{F445311F-34C5-4598-B132-0B8BC97F0F43} = {1A6B83FC-D3D1-4F7A-867D-7E2324CBB22E}
+	EndGlobalSection
+EndGlobal

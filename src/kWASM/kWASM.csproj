@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- netstandard2.0 works cleanly in both KSP 1.12.5 (.NET 4.7.2 Mono) and .NET 8 tests -->
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>kWASM</RootNamespace>
+    <AssemblyName>kWASM</AssemblyName>
+  </PropertyGroup>
+</Project>

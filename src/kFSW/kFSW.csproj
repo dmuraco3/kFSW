@@ -1,0 +1,69 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <RootNamespace>kFSW</RootNamespace>
+    <AssemblyName>kFSW</AssemblyName>
+    <DeployToKsp Condition="'$(DeployToKsp)' == ''">false</DeployToKsp>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\kWASM\kWASM.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(KspManagedDir)\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(KspManagedDir)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(KspManagedDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(KspManagedDir)\UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(KspManagedDir)\UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(KspManagedDir)\UnityEngine.PhysicsModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(KspManagedDir)\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(KspManagedDir)\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CopyToRepoGameData" AfterTargets="Build">
+    <PropertyGroup>
+      <RepoPluginDir>$(MSBuildThisFileDirectory)..\..\GameData\kFSW\Plugins</RepoPluginDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(RepoPluginDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(RepoPluginDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(TargetDir)kWASM.dll" DestinationFolder="$(RepoPluginDir)" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)kWASM.dll')" />
+  </Target>
+
+  <Target Name="DeployToKspDev" AfterTargets="CopyToRepoGameData" Condition="'$(DeployToKsp)' == 'true'">
+    <PropertyGroup>
+      <KspPluginDir>$(KspInstallDir)\GameData\kFSW\Plugins</KspPluginDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(KspPluginDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(KspPluginDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(TargetDir)kWASM.dll" DestinationFolder="$(KspPluginDir)" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)kWASM.dll')" />
+  </Target>
+</Project>

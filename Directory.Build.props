@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <KspInstallDir Condition="'$(KspInstallDir)' == ''">C:\KSP_Dev</KspInstallDir>
+    <KspManagedDir>$(KspInstallDir)\KSP_x64_Data\Managed</KspManagedDir>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <!-- Optional per-machine override (gitignored) -->
+  <Import Project="Directory.Build.props.user" Condition="Exists('Directory.Build.props.user')" />
+</Project>

@@ -1,0 +1,28 @@
+# .NET / C#
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+Directory.Build.props.user
+
+# Rust / Cargo / WASM
+target/
+**/*.rs.bk
+*.wasm
+
+# KSP / Local Dev Artifacts
+GameData/kFSW/Plugins/*.dll
+GameData/kFSW/Plugins/*.pdb
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/extensions.json
