@@ -4,5 +4,25 @@
     <TargetFramework>netstandard2.0</TargetFramework>
     <RootNamespace>kWASM</RootNamespace>
     <AssemblyName>kWASM</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <KwasmNativeReleaseDir Condition="'$(KwasmNativeReleaseDir)' == ''">$(MSBuildThisFileDirectory)..\kWASM.Native\target\release</KwasmNativeReleaseDir>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Content Include="$(KwasmNativeReleaseDir)\kwasm_native.dll" Condition="Exists('$(KwasmNativeReleaseDir)\kwasm_native.dll')">
+      <Link>x86_64\kwasm_native.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="$(KwasmNativeReleaseDir)\libkwasm_native.so" Condition="Exists('$(KwasmNativeReleaseDir)\libkwasm_native.so')">
+      <Link>x86_64\libkwasm_native.so</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="$(KwasmNativeReleaseDir)\libkwasm_native.dylib" Condition="Exists('$(KwasmNativeReleaseDir)\libkwasm_native.dylib')">
+      <Link>x86_64\libkwasm_native.dylib</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
 </Project>

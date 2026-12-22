@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "flight_full",
+    "bad_abi",
+    "minimal_no_optional",
+    "mem_bomb_init",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

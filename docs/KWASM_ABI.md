@@ -51,7 +51,7 @@ Returned by `kwasm_tick`, `kwasm_init`, `kwasm_on_command`, `kwasm_on_abort`, `k
 | `-101` | `KWASM_TRAP` | Guest executed WASM trap / panic / out-of-bounds memory access (details in `err_buf`) |
 | `-102` | `KWASM_MISSING_EXPORT` | Optional guest export not present in `.wasm` module |
 | `-103` | `KWASM_REENTRANT` | Illegal re-entrant call into an active `KwasmInstance` |
-| `-1..-9` | `ERR_*` | Standard ABI error codes (e.g., `ERR_BUFFER_TOO_SMALL`, `ERR_INTERNAL`) |
+| `-1..-10` | `ERR_*` | Standard ABI error codes (e.g., `ERR_BUFFER_TOO_SMALL`, `ERR_INTERNAL`, `ERR_CAPABILITY_UNSUPPORTED`) |
 
 ---
 
@@ -252,7 +252,7 @@ All host functions are imported from module `"env"`. Strings and byte slices are
 - `host_log(level: u32, ptr: u32, len: u32) -> i32` (`0=TRACE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR`)
 - `host_hud_text(ptr: u32, len: u32, duration_s: f32, style: u32, rgba: u32) -> i32`
 - `host_set_status(ptr: u32, len: u32) -> i32` (sets the 1-line status string displayed on the compact Flight Strip)
-- `host_fuel_remaining() -> u64`
+- `host_fuel_remaining() -> u64` *(native fast path: handled directly inside `kwasm_native` via `caller.get_fuel()` without invoking `IKwasmHostDispatcher.Dispatch`)*
 
 ### 5.2 Handle Lifecycle
 - `host_handle_release(handle: u64) -> i32`

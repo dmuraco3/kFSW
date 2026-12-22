@@ -11,10 +11,13 @@ Directory.Build.props.user
 target/
 **/*.rs.bk
 *.wasm
+!src/kWASM.Tests/Fixtures/bin/*.wasm
 
 # KSP / Local Dev Artifacts
-GameData/kFSW/Plugins/*.dll
-GameData/kFSW/Plugins/*.pdb
+GameData/kFSW/Plugins/**/*.dll
+GameData/kFSW/Plugins/**/*.pdb
+GameData/kFSW/Plugins/**/*.so
+GameData/kFSW/Plugins/**/*.dylib
 *.log
 
 # OS / Editor
