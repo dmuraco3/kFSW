@@ -18,8 +18,9 @@
 | **M4** | Rocket & Probe Cooked Steering (`ITorqueProvider` + PID) | Hands-free Kerbin gravity turn & circularization into 85 km orbit across nimble probe & heavy multistage rocket |
 | **M5** | Full kOS World API (Parts/Modules, Orbits/Patches, Nodes, Warp, Targets, `HUDTEXT`, `VECDRAW`) | Automated Mun transfer & orbit insertion using maneuver nodes, conic patches, timewarp, `PartModule` triggers, and `VECDRAW` |
 | **M6** | `kRust` `async`/`.await` Layer + Flash FS + Multi-CPU IPC + Boot Files | Two-stage mission with `async` auto-stager + dual-CPU IPC handoff (within KSP physics range) + VAB boot files |
-| **M7** | CommNet, Power Draw, Aero Steering Tuning, Lifecycle Hardening & Cross-Platform | Docking/undocking, rails warp, EC brownout, CommNet blackout, spaceplane aero steering pass, Linux/macOS native builds |
-| **M8** | **Stretch Goal:** Custom User-Programmable GUIs & Live Telemetry Plots | Guest `.wasm` renders custom slider/button window + 10–20 Hz live altitude/pitch plot in KSP |
+| **M7** | Career Tiers, CommNet, Power Draw, Aero Steering, Lifecycle Hardening & Cross-Platform | Tiered avionics `.cfg`s + capability gating, docking/undocking, rails warp, EC brownout, CommNet blackout, spaceplane aero steering pass, Linux/macOS builds |
+| **M8** | **Stretch Goal 1:** Custom User-Programmable GUIs & Live Telemetry Plots | Guest `.wasm` renders custom slider/button window + 10–20 Hz live altitude/pitch plot in KSP |
+| **M9** | **Stretch Goal 2:** Cosmic Radiation Bit-Flips (SEU) & Multi-CPU TMR Voting | Toggleable SEU bit-flip simulation survived hands-free by a 3-CPU 2-of-3 TMR Voting Group with automatic CPU scrub/reboot |
 
 ---
 
@@ -77,19 +78,27 @@
 - **Verification (`C:\KSP_Dev`):**
   - Two-stage orbital mission where upper stage and decoupled stage run independent `ModuleKFSWCore` CPUs within KSP's physics range, exchange staging handoff over IPC, and run `async` auto-staging watchdogs. *(Note: stock KSP unloads/deletes vessels >2.25 km away below 23 km altitude, so simultaneous booster+upper-stage testing is scoped to orbital/upper-atmosphere physics range.)*
 
-### M7: CommNet, Power Draw, Aero Steering, Lifecycle Hardening & Cross-Platform
+### M7: Career Tiers, CommNet, Power Draw, Aero Steering, Lifecycle Hardening & Cross-Platform
 - **Deliverables:**
+  - Tiered `ModuleKFSWCore` Career parts (Tier 1/2/3 Flash volume, `fuelPerTick`, and `capabilities` bitmask enforced at load-time & runtime, plus `UnlockAllCapabilities` difficulty toggle that unlocks capability gating only).
   - `ModuleKFSWCore` ElectricCharge draw & brownout/recovery behavior.
   - CommNet signal/blackout enforcement for `Archive` & radio IPC.
   - `host_addon_call` extension registry.
   - Aerodynamic control-surface torque/steering pass for spaceplanes & atmospheric planes.
   - Stress tests for docking (`onPartCouple`), undocking, vessel switching, rails timewarp (`vessel.packed`), and unload/reload.
-  - CI build scripts for Windows x64, Linux x64, and macOS `kwasm_native` binaries.
+  - CI build scripts for Windows x64, Linux x64, and macOS `x86_64` `kwasm_native` binaries.
 
-### M8 (Stretch Goal): User-Programmable Custom GUIs & Live Telemetry Plots
+### M8 (Stretch Goal 1): User-Programmable Custom GUIs & Live Telemetry Plots
 - **Deliverables:**
   - Retained-mode `host_gui_*` widget tree renderer in `kFSW` (Windows, Labels, Buttons, Sliders, Toggles, TextInputs, H/V Groups) with per-window event queues.
   - `host_plot_*` ring-buffer + `Texture2D` rasterizer at 10–20 Hz.
   - `kRust` `GuiWindow` / `GuiWidget` / `Plot` RAII wrappers + example ascent dashboard.
 - **Verification (`C:\KSP_Dev`):**
   - Live ascent dashboard tweaking target apoapsis mid-flight via slider while plotting real-time altitude & pitch at 10–20 Hz with < 0.2 ms UI frame cost.
+
+### M9 (Stretch Goal 2): Cosmic Radiation Bit-Flips (SEU) & Multi-CPU TMR Voting
+- **Deliverables:**
+  - Toggleable `SimulateCosmicSEU` difficulty setting (off by default) injecting periodic linear-memory bit-flips / transient faults into `wasmi` instances.
+  - 3-CPU TMR Voting Group arbitration (2-of-3 majority vote on `ControlCommand`, automatic divergence detection, and corrupted-CPU scrub/reboot).
+- **Verification (`C:\KSP_Dev`):**
+  - Inject a forced bit-flip into 1 of 3 linked CPUs mid-ascent; verify the 2 healthy CPUs outvote it with zero attitude glitch and the faulted CPU automatically scrubs and rejoins the voting group.

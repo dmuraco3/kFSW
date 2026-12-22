@@ -134,11 +134,14 @@ self.executor.poll(tlm, cmd);
 
 ## 6. End-to-End Examples
 
-### Example 1: Gravity Turn & Orbital Insertion (Cyclic State Machine)
+### Example 1: Full-Stack Gravity Turn (Cyclic State Machine + `#[krust::commands]` + `async` Auto-Stager & Watchdog)
+
+This example combines every core `kRust` feature in one flight binary: an explicit serializable `Phase` state machine, a typed `set_ap` telecommand, concurrent `async` background tasks (auto-stager + tumble watchdog) re-spawned cleanly on quicksave/quickload, and an `on_abort()` hook.
 
 ```rust
 use krust::prelude::*;
-use serde::{Serialize, Deserialize};
+use krust::task::{Executor, sleep_ut, wait_until, with_cmd};
+use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize)]
 enum Phase { #[default] Prelaunch, Ascent, CoastToAp, Circularize, Orbit }
@@ -148,21 +151,76 @@ struct AscentState {
     phase: Phase,
     #[serde(default = "default_ap")]
     target_ap_m: f64,
+    #[serde(default)]
+    target_inc_rad: f64,
 }
 fn default_ap() -> f64 { 85_000.0 }
 impl Default for AscentState {
-    fn default() -> Self { Self { phase: Phase::Prelaunch, target_ap_m: default_ap() } }
+    fn default() -> Self { Self { phase: Phase::Prelaunch, target_ap_m: default_ap(), target_inc_rad: 0.0 } }
 }
 
-pub struct AscentComputer { state: AscentState }
+pub struct AscentComputer {
+    state: AscentState,
+    executor: Executor, // Re-spawned on init() and restore()
+}
 
-#[krust::app]
+impl AscentComputer {
+    fn spawn_background_tasks(executor: &mut Executor) {
+        // 1. Concurrent async auto-stager
+        executor.spawn(async {
+            loop {
+                wait_until(|tlm| {
+                    tlm.flags.contains(TlmFlags::FLAMEOUT_DETECTED) || tlm.max_thrust < 1.0
+                }).await;
+                with_cmd(|cmd| cmd.trigger_stage());
+                sleep_ut(1.5).await; // Ullage/decoupler settle delay without blocking guidance
+            }
+        });
+
+        // 2. Concurrent async tumble watchdog (aborts if off-course > 35 deg for 2s)
+        executor.spawn(async {
+            loop {
+                wait_until(|tlm| tlm.altitude_asl > 1_000.0 && tlm.steering_error_deg() > 35.0).await;
+                let deadline = current_ut() + 2.0;
+                wait_until(|tlm| tlm.steering_error_deg() < 20.0 || tlm.ut >= deadline).await;
+                if current_ut() >= deadline {
+                    with_cmd(|cmd| cmd.trigger_abort());
+                    break;
+                }
+            }
+        });
+    }
+}
+
+#[krust::commands]
+impl AscentComputer {
+    /// Update target apoapsis (km) and optional inclination (deg) mid-flight.
+    #[krust::command(name = "set_ap")]
+    fn set_apoapsis(
+        &mut self,
+        ctx: &mut FlightContext,
+        ap_km: f64,
+        #[arg(default = 0.0)] inc_deg: f64,
+    ) -> Result<String, String> {
+        if ap_km < 70.0 {
+            return Err("Apoapsis must be >= 70 km for Kerbin orbit".into());
+        }
+        self.state.target_ap_m = ap_km * 1000.0;
+        self.state.target_inc_rad = inc_deg.to_radians();
+        ctx.info(format_args!("Target updated: Ap={ap_km:.1} km, Inc={inc_deg:.1} deg"));
+        Ok(format!("OK: Ap={ap_km:.1} km, Inc={inc_deg:.1} deg"))
+    }
+}
+
+#[krust::app(commands)]
 impl FlightSoftware for AscentComputer {
     type State = AscentState;
 
     fn init(ctx: &mut FlightContext) -> Self {
-        ctx.info("AscentComputer initialized.");
-        Self { state: AscentState::default() }
+        ctx.info("AscentComputer initialized. Type `set_ap <km>` to change target.");
+        let mut executor = Executor::new();
+        Self::spawn_background_tasks(&mut executor);
+        Self { state: AscentState::default(), executor }
     }
 
     fn tick(&mut self, ctx: &mut FlightContext, tlm: &TelemetryFrame, cmd: &mut ControlCommand) {
@@ -174,7 +232,8 @@ impl FlightSoftware for AscentComputer {
             }
             Phase::Ascent => {
                 let pitch_deg = (90.0 * (1.0 - (tlm.altitude_asl / 45_000.0).clamp(0.0, 1.0)).powf(0.65)).max(5.0);
-                cmd.steer_heading_pitch(90.0_f64.to_radians(), pitch_deg.to_radians(), tlm);
+                let heading_rad = (90.0_f64 - self.state.target_inc_rad.to_degrees()).to_radians();
+                cmd.steer_heading_pitch(heading_rad, pitch_deg.to_radians(), tlm);
                 cmd.set_throttle(1.0);
                 if tlm.apoapsis >= self.state.target_ap_m {
                     cmd.set_throttle(0.0);
@@ -199,6 +258,11 @@ impl FlightSoftware for AscentComputer {
             }
             Phase::Orbit => { /* ControlCommand is zeroed each tick -> controls released */ }
         }
+
+        // Poll concurrent auto-stager & tumble watchdog only while actively ascending
+        if matches!(self.state.phase, Phase::Ascent | Phase::Circularize) {
+            self.executor.poll(tlm, cmd);
+        }
     }
 
     fn on_abort(&mut self, ctx: &mut FlightContext, reason: &str) -> AbortAction {
@@ -207,13 +271,23 @@ impl FlightSoftware for AscentComputer {
     }
 
     fn state(&self) -> &Self::State { &self.state }
-    fn restore(_ctx: &mut FlightContext, state: Self::State) -> Self { Self { state } }
+
+    fn restore(ctx: &mut FlightContext, state: Self::State) -> Self {
+        ctx.info("AscentComputer restored from save; re-arming watchdogs.");
+        let mut executor = Executor::new();
+        Self::spawn_background_tasks(&mut executor);
+        Self { state, executor }
+    }
 }
 ```
 
-### Example 2: Stretch Goal — Custom In-Game GUI & Live Telemetry Plot
+### Example 2: Stretch Goal — Custom In-Game GUI & Live Telemetry Plot (Full Lifecycle)
+
+You don't need a separate "launch GUI" step in KSP: as soon as you run `LOAD ascent_dashboard.wasm` (or set it as the part's boot file), `init()` (or `restore()` on quickload) creates the `AscentUi` handles and stores them on `Self`. The window appears automatically in-game and closes cleanly when the handles drop or the CPU is `HALT`/`REBOOT`ed.
 
 ```rust
+use krust::prelude::*;
+
 struct AscentUi {
     win: GuiWindow,
     ap_slider: GuiWidget,
@@ -231,16 +305,45 @@ impl AscentUi {
     }
 }
 
-// Stored on `Self` (created in both `init()` and `restore()` so RAII handles stay alive!):
-// Inside tick():
-for ev in self.ui.win.poll_events() {
-    if ev.widget == self.ui.ap_slider {
-        self.state.target_ap_m = ev.value_f64 * 1000.0;
-    } else if ev.widget == self.ui.abort_btn {
-        cmd.trigger_abort();
-    }
+pub struct DashboardRocket {
+    state: AscentState,
+    ui: AscentUi, // Stored on Self so RAII handles stay alive & visible!
 }
-if tlm.tick_count % 5 == 0 { // 10 Hz plot sampling
-    self.ui.alt_plot.push(0, tlm.met, tlm.altitude_asl / 1000.0);
+
+#[krust::app]
+impl FlightSoftware for DashboardRocket {
+    type State = AscentState;
+
+    fn init(ctx: &mut FlightContext) -> Self {
+        let state = AscentState::default();
+        let ui = AscentUi::create(ctx, state.target_ap_m / 1000.0);
+        Self { state, ui }
+    }
+
+    fn tick(&mut self, _ctx: &mut FlightContext, tlm: &TelemetryFrame, cmd: &mut ControlCommand) {
+        // 1. Drain widget interactions from the on-screen window
+        for ev in self.ui.win.poll_events() {
+            if ev.widget == self.ui.ap_slider {
+                self.state.target_ap_m = ev.value_f64 * 1000.0;
+            } else if ev.widget == self.ui.abort_btn {
+                cmd.trigger_abort();
+            }
+        }
+
+        // 2. Push 10 Hz live altitude samples to the plot
+        if tlm.tick_count % 5 == 0 {
+            self.ui.alt_plot.push(0, tlm.met, tlm.altitude_asl / 1000.0);
+        }
+
+        // 3. Run normal guidance using self.state.target_ap_m ...
+    }
+
+    fn state(&self) -> &Self::State { &self.state }
+
+    fn restore(ctx: &mut FlightContext, state: Self::State) -> Self {
+        // Recreate the GUI window on F9 quickload / hot-reload using the saved target!
+        let ui = AscentUi::create(ctx, state.target_ap_m / 1000.0);
+        Self { state, ui }
+    }
 }
 ```

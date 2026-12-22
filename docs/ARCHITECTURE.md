@@ -59,10 +59,12 @@ flowchart TD
 
 ### 2.3 Concrete Fallback: Wasmtime C API
 
-`kWASM` isolates the backend behind `IKwasmEngine` / `IKwasmInstance`. If future workloads (e.g., real-time convex trajectory optimization / MPC) require JIT throughput beyond `wasmi`, a Wasmtime C API backend can be swapped in with:
+`kWASM` isolates the backend behind `IKwasmEngine` / `IKwasmInstance`. If future workloads require JIT throughput beyond `wasmi`, a Wasmtime C API backend can be swapped in with:
 - `wasmtime_config_consume_fuel_set(cfg, true)`
 - `wasmtime_config_signals_based_traps_set(cfg, false)`
 - `wasmtime_config_memory_guard_size_set(cfg, 0)`
+
+> **Future Exploration (Not on Current Roadmap) — Heavy Off-Tick Compute:** Running heavy numerical optimization (e.g., convex MPC trajectory solvers) or onboard neural nets is an exciting educational/experimental direction, but likely does not belong synchronously inside KSP's main 50 Hz `FixedUpdate()` physics loop. Future research should evaluate an **async background coprocessor** (a dedicated worker thread exchanging snapshots/results via lock-free queues) or an **external WebSocket/RPC bridge** to the user's host machine.
 
 ---
 
@@ -76,8 +78,9 @@ GameData/kFSW/Plugins/
 └── x86_64/
     ├── kwasm_native.dll       (Windows x64)
     ├── libkwasm_native.so     (Linux x64)
-    └── libkwasm_native.dylib  (macOS x64)
+    └── libkwasm_native.dylib  (macOS x64 — runs on Apple Silicon via Rosetta 2)
 ```
+*Note on Apple Silicon:* KSP 1.12.5 on macOS is strictly an `x86_64` binary (executing under Rosetta 2 on M-series Macs). Because an `x86_64` process can only load `x86_64` dynamic libraries, `libkwasm_native.dylib` targets `x86_64-apple-darwin` and covers both Intel and Apple Silicon Macs for as long as KSP 1.12.5 runs on macOS.
 
 ### 3.2 Explicit Preload & Manual Symbol Binding
 Unity/Mono on KSP 1.12.5 does **not** add `GameData/kFSW/Plugins/x86_64/` to the native DLL search path, and calling `SetDllDirectory` mutates process-wide state (risking conflicts with other mods).
@@ -246,6 +249,20 @@ KSP invokes `PartModule.OnLoad(ConfigNode)` during game startup on **part prefab
   - Exposes `CommNetVessel` signal strength, home connection status, and signal delay.
   - Extensible `host_addon_call(addon_id, op_id, ...)` hook for future third-party mod bridges (FAR, RealFuels, Trajectories, AGX).
 
+### 8.1 Career Progression & Computer Tiers
+To fit naturally into KSP Career & Science modes, `ModuleKFSWCore` supports **tiered avionics parts** configured in `.cfg` files across three hardware axes:
+
+| Tier | Tech Node (Target) | Flash Volume | Fuel / Tick (`50 Hz`) | Hardware Capabilities (`capabilities` bitmask) |
+| :---: | :--- | :---: | :---: | :--- |
+| **Tier 1** *(Early Flight Computer)* | Flight Control / Electrics | 64 KiB | ~100k | `RAW_CONTROL`, basic telemetry, staging, terminal/telecommands, local `Flash` |
+| **Tier 2** *(Guidance Computer)* | Precision Eng. / Automation | 256 KiB | ~500k | Adds `COOKED_STEERING`, `ORBIT_SOLVER`, `MANEUVER_NODES`, `TIMEWARP`, `PART_REFLECTION` |
+| **Tier 3** *(Deep-Space Avionics Core)* | Large Probes / Unmanned Tech | 1 MiB | ~2M+ | Adds `IPC_RADIO`, `CUSTOM_GUI`, `TMR_VOTING` (stretch), ultra-low power & mass |
+
+- **Enforcement:**
+  - **Load-Time Import Inspection:** On `LOAD`, `kWASM` inspects the `.wasm` module's import table before calling `kfsw_init` and rejects binaries requiring unsupported capabilities with a clear diagnostic (e.g., *"Cannot load `mun_transfer.wasm`: requires `MANEUVER_NODES` (Tier 2+ CPU)"*).
+  - **Runtime Guard:** Calling a gated host import or control mode returns `ERR_CAPABILITY_UNSUPPORTED`.
+- **Settings Toggle (`UnlockAllCapabilities`):** A KSP Difficulty Settings toggle (default `false` in Career, `true` in Sandbox) disables **feature/capability gating only**, while **CPU speed (`fuelPerTick`) and Flash volume continue to scale with hardware tier** so upgrading avionics remains meaningful.
+
 ---
 
 ## 9. UI Architecture (MVP Terminal + Stretch Goal Custom GUIs)
@@ -262,6 +279,11 @@ Architected upfront as a **retained-mode widget tree** over the handle ABI:
 - Guest creates a window (`host_gui_window_create`) and adds typed widgets (`Label`, `Button`, `Slider`, `Toggle`, `TextInput`, `HGroup`, `VGroup`, `Plot`) during `init()`/`restore()`, storing the RAII handles on `Self`.
 - Host renders the widget tree in `OnGUI` (IMGUI); user interactions are queued per-window and drained via `host_gui_poll_events(window_h, ...)` on `FixedUpdate`.
 - **Live Telemetry Plots:** Guest creates a `Plot` handle with fixed capacity and pushes `(x, y)` samples (`host_plot_push_sample`). Host maintains a fixed ring buffer and rasterizes into a `Texture2D` (`SetPixels32` + `Apply(false)`) at 10–20 Hz — zero shaders, clean `GUI.Window` clipping, negligible CPU/GC cost.
+
+### 9.3 Stretch Goal 2: Cosmic Radiation Bit-Flips (SEU) & Multi-CPU TMR Voting
+*(Scheduled after Custom GUIs & Live Plots)*
+- **Toggleable Realism Setting (`SimulateCosmicSEU`, default `false`):** Periodically injects Single-Event Upsets (flipping a random bit in a `wasmi` instance's linear memory or triggering a transient CPU fault), optionally scaled by altitude, radiation belts, or solar proximity.
+- **Triple Modular Redundancy (TMR) Voting Groups:** Players can link **3 `ModuleKFSWCore` parts** into a TMR Voting Group running the same `.wasm` binary on identical `TelemetryFrame` inputs. `kFSW` performs a **2-of-3 majority vote** on `ControlCommand` every tick; if one CPU diverges or traps due to a bit-flip, the other two outvote it cleanly while the host logs the SEU and automatically scrubs/reboots the corrupted CPU.
 
 ---
 
