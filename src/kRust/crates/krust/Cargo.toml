@@ -7,3 +7,17 @@ description = "Rust SDK for kFSW (Kerbal Flight Software) on kWASM"
 
 [lib]
 crate-type = ["rlib"]
+
+[features]
+default = ["std", "json", "postcard"]
+std = ["serde/std", "serde_json?/std"]
+json = ["dep:serde_json"]
+postcard = ["dep:postcard"]
+
+[dependencies]
+krust-sys.workspace = true
+krust-macros.workspace = true
+libm.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }

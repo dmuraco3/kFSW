@@ -1,0 +1,12 @@
+[package]
+name = "krust-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Raw #[repr(C)] ABI types, constants, and WASM host imports for kFSW/kWASM"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+bitflags.workspace = true

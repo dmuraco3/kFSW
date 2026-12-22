@@ -27,12 +27,25 @@ namespace kFSW.Parts
         private enum PendingActionKind
         {
             Load,
+            LoadSaved,
             Reload,
             Halt,
             Resume,
             Reboot,
             Abort,
             GuestCommand,
+        }
+
+        private readonly struct SavedRestoreInfo
+        {
+            public readonly VmState TargetState;
+            public readonly VmState PreBrownoutState;
+
+            public SavedRestoreInfo(VmState targetState, VmState preBrownoutState)
+            {
+                TargetState = targetState;
+                PreBrownoutState = preBrownoutState;
+            }
         }
 
         private readonly struct PendingAction
@@ -111,6 +124,13 @@ namespace kFSW.Parts
         private int _idleSampleCountdown;
 
         private VmState _preBrownoutState = VmState.Running;
+        private VmState _loadedVmState = VmState.Idle;
+        private VmState _loadedPreBrownoutState = VmState.Running;
+        private string _cachedStateBase64 = string.Empty;
+        private uint _cachedStateSchemaVersion;
+        private string _loadedLastError = string.Empty;
+        private FaultKind _loadedFaultKind = FaultKind.RuntimeError;
+        private bool _hasSavedSnapshot;
         private FaultKind _lastFaultKind = FaultKind.None;
         private string _lastError = string.Empty;
         private string _statusLine = string.Empty;
@@ -215,14 +235,131 @@ namespace kFSW.Parts
             {
                 ecPerSecond = 0.05;
             }
+
+            _cachedStateBase64 = string.Empty;
+            _cachedStateSchemaVersion = 0u;
+            _loadedVmState = VmState.Idle;
+            _loadedPreBrownoutState = VmState.Running;
+            _loadedLastError = string.Empty;
+            _loadedFaultKind = FaultKind.RuntimeError;
+            _hasSavedSnapshot = false;
+
+            if (node != null)
+            {
+                if (node.HasValue(StatePersistence.KeyVmState) &&
+                    StatePersistence.TryParseVmState(node.GetValue(StatePersistence.KeyVmState), out VmState parsedVmState))
+                {
+                    _loadedVmState = parsedVmState;
+                }
+
+                if (node.HasValue(StatePersistence.KeyPreBrownoutState) &&
+                    StatePersistence.TryParseVmState(node.GetValue(StatePersistence.KeyPreBrownoutState), out VmState parsedPreBrownout) &&
+                    (parsedPreBrownout == VmState.Running || parsedPreBrownout == VmState.Paused))
+                {
+                    _loadedPreBrownoutState = parsedPreBrownout;
+                }
+
+                if (node.HasValue(StatePersistence.KeyStateSchemaVersion) &&
+                    StatePersistence.TryParseSchemaVersion(node.GetValue(StatePersistence.KeyStateSchemaVersion), out uint parsedSchema))
+                {
+                    _cachedStateSchemaVersion = parsedSchema;
+                }
+
+                if (node.HasValue(StatePersistence.KeyStateBase64))
+                {
+                    string? rawBase64 = node.GetValue(StatePersistence.KeyStateBase64);
+                    if (!string.IsNullOrEmpty(rawBase64))
+                    {
+                        if (rawBase64!.Length > StatePersistence.MaxStateBase64Length)
+                        {
+                            Debug.LogWarning("[kFSW] Ignored oversized stateBase64 payload (" +
+                                             rawBase64.Length.ToString(CultureInfo.InvariantCulture) + " chars).");
+                        }
+                        else
+                        {
+                            _cachedStateBase64 = rawBase64;
+                        }
+                    }
+                }
+
+                if (node.HasValue(StatePersistence.KeyLastError))
+                {
+                    _loadedLastError = StatePersistence.SanitizeConfigNodeValue(node.GetValue(StatePersistence.KeyLastError), 512);
+                }
+
+                if (node.HasValue(StatePersistence.KeyFaultKind) &&
+                    StatePersistence.TryParseFaultKind(node.GetValue(StatePersistence.KeyFaultKind), out FaultKind parsedFaultKind) &&
+                    parsedFaultKind != FaultKind.None)
+                {
+                    _loadedFaultKind = parsedFaultKind;
+                }
+            }
+
+            _hasSavedSnapshot = _loadedVmState != VmState.Idle && !string.IsNullOrEmpty(programPath);
         }
 
         public override void OnSave(ConfigNode node)
         {
             fuelBudgetStr = _fuelBudget.ToString(CultureInfo.InvariantCulture);
             base.OnSave(node);
-            // M3 hook: persist stateBase64 / stateSchemaVersion / vmState for Running/Paused VMs
-            // (and retain the last good cached stateBase64 when Faulted).
+
+            if (node == null)
+            {
+                return;
+            }
+
+            bool isEditorScene = HighLogic.LoadedSceneIsEditor || HighLogic.LoadedScene == GameScenes.EDITOR;
+
+            // Preserve a loaded snapshot if OnSave runs in Flight before OnStart has restored the VM.
+            if (!isEditorScene && _instance == null && _hasSavedSnapshot && _loadedVmState != VmState.Idle)
+            {
+                WritePersistedSnapshot(
+                    node,
+                    _loadedVmState,
+                    _loadedPreBrownoutState,
+                    _loadedVmState == VmState.Faulted ? _loadedLastError : string.Empty,
+                    _loadedVmState == VmState.Faulted ? _loadedFaultKind : FaultKind.None,
+                    _cachedStateBase64,
+                    _cachedStateSchemaVersion);
+                return;
+            }
+
+            SaveAction action = StatePersistence.GetSaveAction(isEditorScene, State);
+            switch (action)
+            {
+                case SaveAction.MetadataOnly:
+                    node.RemoveValue(StatePersistence.KeyVmState);
+                    node.RemoveValue(StatePersistence.KeyPreBrownoutState);
+                    node.RemoveValue(StatePersistence.KeyStateSchemaVersion);
+                    node.RemoveValue(StatePersistence.KeyStateBase64);
+                    node.RemoveValue(StatePersistence.KeyLastError);
+                    node.RemoveValue(StatePersistence.KeyFaultKind);
+                    break;
+
+                case SaveAction.SaveLiveVm:
+                    TryRefreshCachedStateFromLiveVm();
+                    WritePersistedSnapshot(
+                        node,
+                        State,
+                        _preBrownoutState,
+                        string.Empty,
+                        FaultKind.None,
+                        _cachedStateBase64,
+                        _cachedStateSchemaVersion);
+                    break;
+
+                case SaveAction.UseCachedOnly:
+                    // Never invoke kfsw_save_state on a FAULTED/poisoned VM; persist the last good snapshot.
+                    WritePersistedSnapshot(
+                        node,
+                        VmState.Faulted,
+                        VmState.Running,
+                        _lastError,
+                        _lastFaultKind != FaultKind.None ? _lastFaultKind : FaultKind.RuntimeError,
+                        _cachedStateBase64,
+                        _cachedStateSchemaVersion);
+                    break;
+            }
         }
 
         public override void OnStart(StartState state)
@@ -264,7 +401,7 @@ namespace kFSW.Parts
 
             if (coreEnabled)
             {
-                TryEnqueueAutoLoad();
+                EnqueueInitialStartupLoad();
             }
         }
 
@@ -505,9 +642,42 @@ namespace kFSW.Parts
 
                 if (State == VmState.Idle && _instance == null)
                 {
-                    TryEnqueueAutoLoad();
+                    EnqueueInitialStartupLoad();
                 }
             }
+        }
+
+        private void EnqueueInitialStartupLoad()
+        {
+            if (_hasSavedSnapshot)
+            {
+                _hasSavedSnapshot = false;
+                VmState savedState = _loadedVmState;
+                VmState savedPreBrownout = _loadedPreBrownoutState;
+                string savedError = _loadedLastError;
+                if (savedState == VmState.Faulted)
+                {
+                    State = VmState.Faulted;
+                    _lastError = savedError;
+                    _lastFaultKind = _loadedFaultKind != FaultKind.None ? _loadedFaultKind : FaultKind.RuntimeError;
+                    LogBuffer.Add(
+                        LogLevel.Error,
+                        string.IsNullOrEmpty(savedError)
+                            ? "Restored in FAULTED state. Use RELOAD or REBOOT to recover."
+                            : "Restored in FAULTED state (" + savedError + "). Use RELOAD or REBOOT to recover.",
+                        CurrentMet);
+                    KFSWExecutive.Instance?.NotifyFault(this, _lastFaultKind, _lastError);
+                }
+                else
+                {
+                    ulong packedStates = ((ulong)savedPreBrownout << 32) | (ulong)savedState;
+                    EnqueueAction(new PendingAction(PendingActionKind.LoadSaved, programPath, keepState: true, value: packedStates));
+                }
+
+                return;
+            }
+
+            TryEnqueueAutoLoad();
         }
 
         private void TryEnqueueAutoLoad()
@@ -644,6 +814,7 @@ namespace kFSW.Parts
                     }
 
                     bool requiresExecutive = action.Kind == PendingActionKind.Load
+                        || action.Kind == PendingActionKind.LoadSaved
                         || action.Kind == PendingActionKind.Reload
                         || action.Kind == PendingActionKind.Reboot;
                     if (requiresExecutive && KFSWExecutive.Instance == null)
@@ -697,6 +868,24 @@ namespace kFSW.Parts
                     LoadProgram(action.Text, action.KeepState);
                     break;
 
+                case PendingActionKind.LoadSaved:
+                {
+                    VmState targetState = (VmState)(uint)(action.Value & 0xFFFFFFFFUL);
+                    VmState preBrownoutState = (VmState)(uint)(action.Value >> 32);
+                    if (targetState != VmState.Running && targetState != VmState.Paused && targetState != VmState.Brownout)
+                    {
+                        targetState = VmState.Running;
+                    }
+
+                    if (preBrownoutState != VmState.Running && preBrownoutState != VmState.Paused)
+                    {
+                        preBrownoutState = VmState.Running;
+                    }
+
+                    LoadProgram(action.Text, keepState: false, savedRestore: new SavedRestoreInfo(targetState, preBrownoutState));
+                    break;
+                }
+
                 case PendingActionKind.Reload:
                 {
                     string target = !string.IsNullOrEmpty(programPath) ? programPath : bootFile;
@@ -745,7 +934,7 @@ namespace kFSW.Parts
             }
         }
 
-        private void LoadProgram(string pathOrName, bool keepState)
+        private void LoadProgram(string pathOrName, bool keepState, SavedRestoreInfo? savedRestore = null)
         {
             if (!coreEnabled)
             {
@@ -755,8 +944,36 @@ namespace kFSW.Parts
 
             if (!ArchiveSettings.TryResolveWasmPath(pathOrName, out string fullPath, out string resolveError))
             {
-                HandleLoadFailure(string.IsNullOrEmpty(resolveError) ? "Failed to resolve WASM path." : resolveError);
-                return;
+                bool resolvedFallback = false;
+                if (savedRestore.HasValue)
+                {
+                    string fileName = string.Empty;
+                    try
+                    {
+                        fileName = Path.GetFileName(pathOrName);
+                    }
+                    catch (ArgumentException)
+                    {
+                        fileName = string.Empty;
+                    }
+
+                    if (!string.IsNullOrEmpty(fileName) &&
+                        !string.Equals(fileName, pathOrName, StringComparison.Ordinal) &&
+                        ArchiveSettings.TryResolveWasmPath(fileName, out fullPath, out _))
+                    {
+                        resolvedFallback = true;
+                        LogBuffer.Add(
+                            LogLevel.Info,
+                            "Saved program path not found; resolved '" + fileName + "' from active archive.",
+                            CurrentMet);
+                    }
+                }
+
+                if (!resolvedFallback)
+                {
+                    HandleLoadFailure(string.IsNullOrEmpty(resolveError) ? "Failed to resolve WASM path." : resolveError);
+                    return;
+                }
             }
 
             KFSWExecutive? exec = KFSWExecutive.Instance;
@@ -776,6 +993,7 @@ namespace kFSW.Parts
 
             IKwasmModule? newModule = null;
             IKwasmInstance? newInstance = null;
+            string? savedStatusLine = null;
             try
             {
                 FileInfo info = new FileInfo(fullPath);
@@ -847,11 +1065,60 @@ namespace kFSW.Parts
                 VmState priorState = State;
                 bool hadExistingInstance = _instance != null;
                 bool restored = false;
-                if (keepState && _instance != null && priorState != VmState.Faulted && priorState != VmState.Idle)
+                string nextCachedStateBase64 = string.Empty;
+                uint nextCachedStateSchemaVersion = 0u;
+
+                if (savedRestore.HasValue)
+                {
+                    if (!string.IsNullOrEmpty(_cachedStateBase64))
+                    {
+                        if (StatePersistence.TryDecodeStateBase64(_cachedStateBase64, out byte[] stateBytes, out string decodeErr))
+                        {
+                            if (stateBytes.Length <= KwasmAbiConstants.ScratchSize)
+                            {
+                                KwasmStatus loadStatus = newInstance.LoadState(
+                                    stateBytes,
+                                    stateBytes.Length,
+                                    _cachedStateSchemaVersion,
+                                    KwasmAbiConstants.EmergencyFuelBudget);
+                                if (loadStatus == KwasmStatus.Ok)
+                                {
+                                    restored = true;
+                                    nextCachedStateBase64 = _cachedStateBase64;
+                                    nextCachedStateSchemaVersion = _cachedStateSchemaVersion;
+                                    LogBuffer.Add(LogLevel.Info, "State restored from save (" + stateBytes.Length + " B, schema v" + _cachedStateSchemaVersion + ").", CurrentMet);
+                                }
+                                else
+                                {
+                                    LogBuffer.Add(LogLevel.Warn, "Saved state restore failed (" + loadStatus + "); falling back to kfsw_init.", CurrentMet);
+                                }
+                            }
+                            else
+                            {
+                                LogBuffer.Add(LogLevel.Warn, "Saved state exceeds scratch buffer size; falling back to kfsw_init.", CurrentMet);
+                            }
+                        }
+                        else
+                        {
+                            LogBuffer.Add(LogLevel.Warn, "Saved state payload invalid (" + decodeErr + "); falling back to kfsw_init.", CurrentMet);
+                        }
+                    }
+                    else
+                    {
+                        LogBuffer.Add(LogLevel.Info, "No saved state payload available; calling kfsw_init.", CurrentMet);
+                    }
+                }
+                else if (keepState && _instance != null && priorState != VmState.Faulted && priorState != VmState.Idle)
                 {
                     int savedLen = _instance.SaveState(_scratchBuffer!, out uint schemaVersion, KwasmAbiConstants.EmergencyFuelBudget);
                     if (savedLen > 0)
                     {
+                        if (StatePersistence.EncodeStateBase64(_scratchBuffer, savedLen, out string encoded))
+                        {
+                            nextCachedStateBase64 = encoded;
+                            nextCachedStateSchemaVersion = schemaVersion;
+                        }
+
                         KwasmStatus loadStatus = newInstance.LoadState(_scratchBuffer!, savedLen, schemaVersion, KwasmAbiConstants.EmergencyFuelBudget);
                         if (loadStatus == KwasmStatus.Ok)
                         {
@@ -860,6 +1127,8 @@ namespace kFSW.Parts
                         }
                         else
                         {
+                            nextCachedStateBase64 = string.Empty;
+                            nextCachedStateSchemaVersion = 0u;
                             LogBuffer.Add(LogLevel.Warn, "State restore failed (" + loadStatus + "); falling back to kfsw_init.", CurrentMet);
                         }
                     }
@@ -872,9 +1141,15 @@ namespace kFSW.Parts
                         LogBuffer.Add(LogLevel.Warn, "kfsw_save_state returned " + savedLen + "; falling back to kfsw_init.", CurrentMet);
                     }
                 }
+                else if (keepState && priorState == VmState.Faulted)
+                {
+                    LogBuffer.Add(LogLevel.Info, "Faulted VM cannot save state; restarting fresh from kfsw_init.", CurrentMet);
+                }
 
                 if (!restored)
                 {
+                    savedStatusLine = _statusLine;
+                    _statusLine = string.Empty;
                     KwasmStatus initStatus = newInstance.Init(KwasmAbiConstants.EmergencyFuelBudget, out ulong initFuel);
                     _lastFuelUsed = initFuel;
                     if (initFuel > _peakFuelUsed)
@@ -884,6 +1159,11 @@ namespace kFSW.Parts
 
                     if (initStatus != KwasmStatus.Ok && initStatus != KwasmStatus.MissingExport)
                     {
+                        if (hadExistingInstance && priorState != VmState.Faulted)
+                        {
+                            _statusLine = savedStatusLine;
+                        }
+
                         string err = string.IsNullOrEmpty(newInstance.LastError)
                             ? "kfsw_init failed: " + initStatus
                             : "kfsw_init failed (" + initStatus + "): " + newInstance.LastError;
@@ -919,14 +1199,32 @@ namespace kFSW.Parts
                 programSha256 = sha256;
                 _commandManifestJson = manifestJson;
                 _lastLoadedFileWriteUtc = writeUtc;
+                _cachedStateBase64 = restored ? nextCachedStateBase64 : string.Empty;
+                _cachedStateSchemaVersion = restored ? nextCachedStateSchemaVersion : 0u;
                 if (!restored)
                 {
                     _tickCount = 0;
-                    _statusLine = string.Empty;
                 }
 
                 _injector.Release(_boundVessel, false);
-                if (hadExistingInstance && priorState == VmState.Paused)
+                if (savedRestore.HasValue)
+                {
+                    State = savedRestore.Value.TargetState;
+                    if (State == VmState.Brownout)
+                    {
+                        _preBrownoutState = savedRestore.Value.PreBrownoutState;
+                        _lastFaultKind = FaultKind.Brownout;
+                        _lastError = "ElectricCharge depleted";
+                        exec.NotifyFault(this, FaultKind.Brownout, _lastError);
+                    }
+                    else
+                    {
+                        _lastFaultKind = FaultKind.None;
+                        _lastError = string.Empty;
+                        exec.ClearFault(this);
+                    }
+                }
+                else if (hadExistingInstance && priorState == VmState.Paused)
                 {
                     State = VmState.Paused;
                     _lastFaultKind = FaultKind.None;
@@ -949,6 +1247,11 @@ namespace kFSW.Parts
             }
             catch (Exception ex)
             {
+                if (savedStatusLine != null && _instance != null && State != VmState.Faulted)
+                {
+                    _statusLine = savedStatusLine;
+                }
+
                 DisposeInstance(ref newInstance);
                 DisposeModule(ref newModule);
                 HandleLoadFailure("Load failed: " + ex.Message);
@@ -1014,6 +1317,13 @@ namespace kFSW.Parts
             _statusLine = string.Empty;
             _lastError = string.Empty;
             _lastFaultKind = FaultKind.None;
+            _cachedStateBase64 = string.Empty;
+            _cachedStateSchemaVersion = 0u;
+            _loadedVmState = VmState.Idle;
+            _loadedPreBrownoutState = VmState.Running;
+            _loadedLastError = string.Empty;
+            _loadedFaultKind = FaultKind.RuntimeError;
+            _hasSavedSnapshot = false;
             _tickCount = 0;
             _lastFuelUsed = 0UL;
             _peakFuelUsed = 0UL;
@@ -1023,14 +1333,12 @@ namespace kFSW.Parts
 
             LogBuffer.Add(LogLevel.Info, "Rebooted.", CurrentMet);
 
+            programPath = string.Empty;
+            programSha256 = string.Empty;
+
             if (coreEnabled && !string.IsNullOrEmpty(bootFile))
             {
                 LoadProgram(bootFile, false);
-            }
-            else
-            {
-                programPath = string.Empty;
-                programSha256 = string.Empty;
             }
         }
 
@@ -1138,11 +1446,16 @@ namespace kFSW.Parts
                 if (responseLen > 0)
                 {
                     string response = Encoding.UTF8.GetString(_scratchBuffer!, 0, responseLen);
-                    LogBuffer.Add(LogLevel.Info, response, CurrentMet);
+                    LogLevel level = response.StartsWith("ERR:", StringComparison.Ordinal) ? LogLevel.Warn : LogLevel.Info;
+                    LogBuffer.Add(level, response, CurrentMet);
                 }
                 else if (responseLen == (int)KwasmStatus.MissingExport)
                 {
                     LogBuffer.Add(LogLevel.Warn, "Loaded program does not export kfsw_on_command.", CurrentMet);
+                }
+                else if (responseLen == (int)KwasmStatus.ErrBufferTooSmall)
+                {
+                    LogBuffer.Add(LogLevel.Error, "Guest command response exceeded buffer capacity.", CurrentMet);
                 }
                 else if (responseLen < 0)
                 {
@@ -1373,6 +1686,111 @@ namespace kFSW.Parts
             DisposeInstance(ref _instance);
             DisposeModule(ref _module);
             _commandManifestJson = string.Empty;
+        }
+
+        private void TryRefreshCachedStateFromLiveVm()
+        {
+            if (_executing || _instance == null)
+            {
+                return;
+            }
+
+            try
+            {
+                EnsureBuffers();
+                int savedLen = _instance.SaveState(_scratchBuffer!, out uint schemaVersion, KwasmAbiConstants.EmergencyFuelBudget);
+                if (savedLen > 0)
+                {
+                    if (StatePersistence.EncodeStateBase64(_scratchBuffer, savedLen, out string encoded))
+                    {
+                        _cachedStateBase64 = encoded;
+                        _cachedStateSchemaVersion = schemaVersion;
+                    }
+                    else
+                    {
+                        Debug.LogWarning("[kFSW] Failed to encode saved VM state (" +
+                                         savedLen.ToString(CultureInfo.InvariantCulture) + " B); keeping cached snapshot.");
+                    }
+                }
+                else if (savedLen == 0)
+                {
+                    _cachedStateBase64 = string.Empty;
+                    _cachedStateSchemaVersion = schemaVersion;
+                }
+                else if (savedLen == (int)KwasmStatus.MissingExport)
+                {
+                    // Program does not implement kfsw_save_state; leave cache untouched.
+                }
+                else
+                {
+                    KwasmStatus status = (KwasmStatus)savedLen;
+                    string detail = status == KwasmStatus.ErrBufferTooSmall
+                        ? "state payload exceeds " + StatePersistence.MaxStatePayloadBytes.ToString(CultureInfo.InvariantCulture) + " B limit"
+                        : (string.IsNullOrEmpty(_instance.LastError) ? status.ToString() : status + ": " + _instance.LastError);
+                    string cacheNote = !string.IsNullOrEmpty(_cachedStateBase64)
+                        ? "cached snapshot is stale"
+                        : "no cached snapshot available";
+                    string message = "State save failed (" + detail + "); " + cacheNote + ".";
+                    Debug.LogWarning("[kFSW] " + message);
+                    LogBuffer.Add(LogLevel.Error, message, CurrentMet);
+                    KFSWExecutive.Instance?.PostHudText("kFSW save failed (" + status + ") \u2014 snapshot may be stale", 4f, 0u, 0xFF4444FFu);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[kFSW] Exception during kfsw_save_state: " + ex.Message + "; keeping cached snapshot.");
+            }
+        }
+
+        private static void WritePersistedSnapshot(
+            ConfigNode node,
+            VmState vmState,
+            VmState preBrownoutState,
+            string lastError,
+            FaultKind faultKind,
+            string stateBase64,
+            uint stateSchemaVersion)
+        {
+            node.SetValue(StatePersistence.KeyVmState, StatePersistence.FormatVmState(vmState), createIfNotFound: true);
+
+            if (vmState == VmState.Brownout)
+            {
+                node.SetValue(StatePersistence.KeyPreBrownoutState, StatePersistence.FormatVmState(preBrownoutState), createIfNotFound: true);
+            }
+            else
+            {
+                node.RemoveValue(StatePersistence.KeyPreBrownoutState);
+            }
+
+            if (vmState == VmState.Faulted)
+            {
+                FaultKind persistedKind = faultKind != FaultKind.None ? faultKind : FaultKind.RuntimeError;
+                node.SetValue(StatePersistence.KeyFaultKind, StatePersistence.FormatFaultKind(persistedKind), createIfNotFound: true);
+            }
+            else
+            {
+                node.RemoveValue(StatePersistence.KeyFaultKind);
+            }
+
+            if (vmState == VmState.Faulted && !string.IsNullOrEmpty(lastError))
+            {
+                node.SetValue(StatePersistence.KeyLastError, StatePersistence.SanitizeConfigNodeValue(lastError, 512), createIfNotFound: true);
+            }
+            else
+            {
+                node.RemoveValue(StatePersistence.KeyLastError);
+            }
+
+            if (!string.IsNullOrEmpty(stateBase64))
+            {
+                node.SetValue(StatePersistence.KeyStateSchemaVersion, stateSchemaVersion.ToString(CultureInfo.InvariantCulture), createIfNotFound: true);
+                node.SetValue(StatePersistence.KeyStateBase64, stateBase64, createIfNotFound: true);
+            }
+            else
+            {
+                node.RemoveValue(StatePersistence.KeyStateSchemaVersion);
+                node.RemoveValue(StatePersistence.KeyStateBase64);
+            }
         }
 
         private void EnsureBuffers()

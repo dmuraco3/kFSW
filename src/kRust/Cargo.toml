@@ -1,10 +1,33 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/krust-sys",
+    "crates/krust-macros",
     "crates/krust",
+    "crates/krust-examples",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+[workspace.dependencies]
+krust-sys = { path = "crates/krust-sys" }
+krust-macros = { path = "crates/krust-macros" }
+krust = { path = "crates/krust" }
+bitflags = { version = "2.13.2", default-features = false }
+libm = { version = "0.2.16", default-features = false }
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.10", features = ["full"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

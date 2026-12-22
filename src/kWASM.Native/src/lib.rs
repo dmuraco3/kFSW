@@ -1268,6 +1268,30 @@ pub unsafe extern "C" fn kwasm_save_state(
     catch_ffi_i32(err_buf, err_cap, || {
         clear_err(err_buf, err_cap);
         if !out_schema_ver.is_null() {
+            let ver_addr = out_schema_ver as usize;
+            let Some(ver_end) = ver_addr.checked_add(size_of::<u32>()) else {
+                write_err(
+                    err_buf,
+                    err_cap,
+                    "out_schema_ver pointer range overflows address space",
+                );
+                return ERR_INVALID_ARG;
+            };
+            if out_cap > 0 && !out_buf.is_null() && out_cap <= isize::MAX as usize {
+                let buf_addr = out_buf as usize;
+                let Some(buf_end) = buf_addr.checked_add(out_cap) else {
+                    write_err(err_buf, err_cap, "out_buf pointer range overflows address space");
+                    return ERR_INVALID_ARG;
+                };
+                if buf_addr < ver_end && ver_addr < buf_end {
+                    write_err(
+                        err_buf,
+                        err_cap,
+                        "out_buf and out_schema_ver buffers must not overlap",
+                    );
+                    return ERR_INVALID_ARG;
+                }
+            }
             // SAFETY: caller guarantees valid writable pointer when non-null.
             unsafe {
                 *out_schema_ver = 0;
@@ -1283,6 +1307,10 @@ pub unsafe extern "C" fn kwasm_save_state(
         }
         if out_cap > isize::MAX as usize {
             write_err(err_buf, err_cap, "out_cap exceeds isize::MAX");
+            return ERR_INVALID_ARG;
+        }
+        if out_cap > 0 && (out_buf as usize).checked_add(out_cap).is_none() {
+            write_err(err_buf, err_cap, "out_buf pointer range overflows address space");
             return ERR_INVALID_ARG;
         }
         let (_guard, inner) = match try_enter_instance(inst, err_buf, err_cap) {
@@ -2334,6 +2362,56 @@ mod tests {
         assert_eq!(sn, state_payload.len() as i32);
         assert_eq!(schema_out, 7);
         assert_eq!(&state_out[..state_payload.len()], state_payload);
+
+        // Save state rejects overlapping out_buf / out_schema_ver before clobbering schema word.
+        let mut overlap = [0x1234_5678u32; 8];
+        let overlap_buf = overlap.as_mut_ptr().cast::<u8>();
+        let overlap_ver = overlap.as_mut_ptr();
+        assert_eq!(
+            unsafe {
+                kwasm_save_state(
+                    env.inst,
+                    overlap_buf,
+                    size_of::<[u32; 8]>(),
+                    overlap_ver,
+                    50_000,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            ERR_INVALID_ARG
+        );
+        assert_eq!(overlap[0], 0x1234_5678u32);
+
+        // Save state rejects address-space overflowing pointers.
+        assert_eq!(
+            unsafe {
+                kwasm_save_state(
+                    env.inst,
+                    ptr::null_mut(),
+                    0,
+                    (usize::MAX - 1) as *mut u32,
+                    50_000,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe {
+                kwasm_save_state(
+                    env.inst,
+                    (usize::MAX - 2) as *mut u8,
+                    8,
+                    ptr::null_mut(),
+                    50_000,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            ERR_INVALID_ARG
+        );
     }
 
     #[test]
