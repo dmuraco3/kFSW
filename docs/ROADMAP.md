@@ -30,7 +30,7 @@
 - **Deliverables:**
   - `src/kWASM.Native` Rust `cdylib` crate embedding latest stable `wasmi` (register-machine release, verified against crates.io at start of M1) with `catch_unwind`-guarded C FFI (`kwasm_engine_*`, `kwasm_module_*`, `kwasm_instance_*`, `kwasm_caller_mem_read/write`, `kwasm_tick`, `kwasm_init`, `kwasm_get_command_manifest`, `kwasm_on_command`, `kwasm_on_abort`, `kwasm_save_state`, `kwasm_load_state`).
   - `src/kWASM` C# explicit native loader (`LoadLibraryW`/`dlopen` + `GetProcAddress`/`dlsym`), `SafeHandle` wrappers, `GCHandle` instance pinning, static `try/catch`-guarded dispatch delegate, and `TelemetryFrame`/`ControlCommand` `[StructLayout(LayoutKind.Sequential)]` structs.
-  - MSBuild target copying `kwasm_native.dll` to `GameData/kFSW/Plugins/x86_64/`.
+  - MSBuild target copying `kwasm_native.dll` to `GameData/kFSW/Plugins/PluginData/x86_64/`.
 - **Verification (`kWASM.Tests`):**
   - Automated ABI layout test asserting `Marshal.SizeOf` and `Marshal.OffsetOf` match Rust `core::mem::size_of` / `offset_of!` for every struct (`TelemetryFrame`, `ControlCommand`, `PartInfo`, `BodyInfo`, `OrbitPatchInfo`, `VesselBounds`, `GuiEvent`).
   - Infinite-loop `.wasm` traps deterministically with `KWASM_OUT_OF_FUEL` in < 5 ms.
@@ -40,10 +40,10 @@
 
 ### M2: `kFSW` Core `PartModule`, Raw Controls & MVP Terminal
 - **Deliverables:**
-  - `ModuleKFSWCore` `PartModule` (strict `OnLoad` cache vs `OnStart` Flight init, 0 EC/s when `IDLE`, VAB `bootFile` selector & auto-reload on Revert) + ModuleManager patch adding it to stock probe cores/pods.
+  - `ModuleKFSWCore` `PartModule` (strict `OnLoad` cache vs `OnStart` Flight init, 0 EC/s when `IDLE`, VAB `bootFile` selector & auto-reload on Revert) + standalone Flight Computer parts (`kFSW-125 Inline Flight Computer` and `kFSW-R Radial Flight Computer` under `GameData/kFSW/Parts/`).
   - `KFSWExecutive` `KSPAddon` + `ApplicationLauncher` toolbar button (with red fault tint + `ScreenMessage` alert on `FAULTED`/`BROWNOUT`/`OUT_OF_FUEL`).
   - Telemetry sampler (`Planetarium.Zup.WorldToLocal`, `Orbit.pos`/`vel`, `ang_vel_body = (-w.y, -w.x, -w.z)`, `steering_error_rad`) + buffered `OnFlyByWire` raw control injector + `sas_mode` support.
-  - MVP IMGUI Terminal window (namespaced window IDs, strict `InputLockManager` cleanup on focus-loss/`onHideUI`/`onGameSceneLoadRequested`), compact collapsible **Flight Strip** (`host_set_status`, fuel %, `HALT`/`ABORT`/`RELOAD`), Layer 1 executive & inspection commands (`STATUS`, `LOAD`, `RELOAD`, `HALT`, `REBOOT`, `ABORT`, `FUEL`, `PARTS`, `INSPECT`, `TLM`, `HELP`), user-configurable external `Archive` directory (point directly at Cargo `target/`), and debounced file-watcher hot-reload.
+  - MVP IMGUI Terminal window (namespaced window IDs, strict `InputLockManager` cleanup on focus-loss/`onHideUI`/`onGameSceneLoadRequested`), unified collapsible **Flight Strip** (`host_set_status`, CPU cycle %, `HALT`/`RESUME`/`ABORT`/`RELOAD`), Layer 1 executive & inspection commands (`STATUS`, `LOAD`, `RELOAD`, `HALT`, `RESUME`, `REBOOT`, `ABORT`, `CYCLES`, `PARTS`, `INSPECT`, `TLM`, `ARCHIVE`, `CLEAR`, `HELP`), user-configurable external `Archive` directory (point directly at Cargo `target/`), and debounced file-watcher hot-reload.
   - Precompiled starter `.wasm` fixtures in `GameData/kFSW/FlightSoftware/` (decoupled from M3's `kRust` SDK) to verify telemetry & controls on the launchpad in 60 seconds.
 - **Verification (`C:\KSP_Dev`):**
   - Load test fixture `.wasm` on launchpad, empirically verify FRD pitch/yaw/roll/RCS translation signs and `attitude_eci` both below and above 100 km, verify `Space` in terminal does not stage rocket, test `ABORT` fallback while guest is trapped in infinite loop, hot-reload `.wasm` mid-flight.

@@ -54,7 +54,9 @@ namespace kWASM.Native
 
         /// <summary>
         /// Returns the expected absolute path to the platform-specific <c>kwasm_native</c> binary
-        /// under <c>x86_64/</c> alongside <c>kWASM.dll</c>.
+        /// under <c>PluginData/x86_64/</c> alongside <c>kWASM.dll</c>.
+        /// Keeping native libraries inside <c>PluginData/</c> prevents KSP's <c>AssemblyLoader</c>
+        /// from trying to parse unmanaged DLLs as .NET assemblies during game load.
         /// </summary>
         public static string GetDefaultLibraryPath()
         {
@@ -74,7 +76,7 @@ namespace kWASM.Native
                     $"Could not determine base directory to locate '{libName}' (both Assembly.Location and AppContext.BaseDirectory are empty).");
             }
 
-            return Path.Combine(assemblyDir, "x86_64", libName);
+            return Path.Combine(assemblyDir, "PluginData", "x86_64", libName);
         }
 
         internal static KwasmNativeFunctions Load(string? explicitLibraryPath = null)

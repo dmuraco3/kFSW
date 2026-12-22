@@ -12,6 +12,7 @@ target/
 **/*.rs.bk
 *.wasm
 !src/kWASM.Tests/Fixtures/bin/*.wasm
+!GameData/kFSW/FlightSoftware/*.wasm
 
 # KSP / Local Dev Artifacts
 GameData/kFSW/Plugins/**/*.dll

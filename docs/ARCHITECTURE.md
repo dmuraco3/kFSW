@@ -14,7 +14,7 @@
 flowchart TD
     subgraph KSP["KSP 1.12.5 Process (Unity 2019.4 / Mono / net472)"]
         KFSW["kFSW.dll (net472)<br/>PartModule, Telemetry/Control Bus,<br/>Cooked Steering, Handle Table, Terminal & GUI"]
-        KWASM["kWASM.dll (netstandard2.0)<br/>IKwasmRuntime, Safe P/Invoke,<br/>Flat-Struct Marshaling, Fuel Policy"]
+        KWASM["kWASM.dll (net472;net8.0)<br/>IKwasmRuntime, Safe P/Invoke,<br/>Flat-Struct Marshaling, Fuel Policy"]
         NATIVE["kwasm_native.dll (Rust cdylib)<br/>wasmi Register-Machine Interpreter,<br/>Deterministic Fuel Metering, Linear Memory"]
         GUEST["Guest Flight Software (.wasm)<br/>kRust (Rust wasm32-unknown-unknown) or C/C++"]
     end
@@ -32,7 +32,7 @@ flowchart TD
 | Layer | Artifact | Target / Language | Responsibility |
 | :--- | :--- | :--- | :--- |
 | **Host Mod** | `kFSW.dll` | `net472` / C# | `ModuleKFSWCore` `PartModule`, `KSPAddon` executive, KSP API & coordinate conversion, `OnFlyByWire` / cooked steering, generational handle table, `ConfigNode` persistence, IMGUI terminal & custom GUI renderer. |
-| **Runtime Bridge** | `kWASM.dll` | `netstandard2.0` / C# | KSP-free runtime abstraction (`IKwasmRuntime`), explicit native library loader, pinned static callback registry, `SafeHandle` native wrappers, flat-struct ABI marshaling, deterministic fuel & memory policy. Testable headlessly in `kWASM.Tests` (`net8.0` xUnit). |
+| **Runtime Bridge** | `kWASM.dll` | `net472;net8.0` / C# | KSP-free runtime abstraction (`IKwasmRuntime`), explicit native library loader, pinned static callback registry, `SafeHandle` native wrappers, flat-struct ABI marshaling, deterministic fuel & memory policy. Ships pure `net472` in KSP 1.12.5 (no `netstandard.dll` dependency) and builds `net8.0` for headless `kWASM.Tests` xUnit tests. |
 | **Native Engine** | `kwasm_native.dll` | Rust `cdylib` (`wasmi`) | Compiles/validates `.wasm` modules, instantiates fuel-metered `wasmi` stores, copies `TelemetryFrame`/`ControlCommand` directly in/out of WASM linear memory via cached `u32` offsets, exposes bounds-checked `KwasmCaller*` memory accessors, dispatches host imports behind `catch_unwind`. |
 | **Guest SDK** | `krust` | Rust `wasm32-unknown-unknown` | Safe cyclic state machine (`FlightSoftware` trait), optional `async`/`.await` layer, `#[krust::commands]` telecommands, state serialization, RAII handle wrappers. |
 
@@ -75,15 +75,17 @@ flowchart TD
 GameData/kFSW/Plugins/
 ├── kFSW.dll
 ├── kWASM.dll
-└── x86_64/
-    ├── kwasm_native.dll       (Windows x64)
-    ├── libkwasm_native.so     (Linux x64)
-    └── libkwasm_native.dylib  (macOS x64 — runs on Apple Silicon via Rosetta 2)
+└── PluginData/
+    └── x86_64/
+        ├── kwasm_native.dll       (Windows x64)
+        ├── libkwasm_native.so     (Linux x64)
+        └── libkwasm_native.dylib  (macOS x64 — runs on Apple Silicon via Rosetta 2)
 ```
+*Why `PluginData/x86_64/`?* KSP's `AssemblyLoader` scans all `.dll` files in `GameData/` (except directories named `PluginData/`) and calls `Version.Parse(FileVersionInfo.FileVersion)` on them—which throws `ArgumentNullException` and hangs `GameDatabase.LoadObjects` on native Rust DLLs. Placing `kwasm_native.*` inside `PluginData/x86_64/` keeps KSP's `AssemblyLoader` completely away from it while `NativeLoader` loads it explicitly via `LoadLibraryW`/`dlopen`.
 *Note on Apple Silicon:* KSP 1.12.5 on macOS is strictly an `x86_64` binary (executing under Rosetta 2 on M-series Macs). Because an `x86_64` process can only load `x86_64` dynamic libraries, `libkwasm_native.dylib` targets `x86_64-apple-darwin` and covers both Intel and Apple Silicon Macs for as long as KSP 1.12.5 runs on macOS.
 
 ### 3.2 Explicit Preload & Manual Symbol Binding
-Unity/Mono on KSP 1.12.5 does **not** add `GameData/kFSW/Plugins/x86_64/` to the native DLL search path, and calling `SetDllDirectory` mutates process-wide state (risking conflicts with other mods).
+Unity/Mono on KSP 1.12.5 does **not** add `GameData/kFSW/Plugins/PluginData/x86_64/` to the native DLL search path, and calling `SetDllDirectory` mutates process-wide state (risking conflicts with other mods).
 
 `kWASM` therefore uses **explicit dynamic loading**:
 1. Locate `pluginDir = Path.GetDirectoryName(typeof(NativeLoader).Assembly.Location)`.
@@ -109,7 +111,7 @@ Unity/Mono on KSP 1.12.5 does **not** add `GameData/kFSW/Plugins/x86_64/` to the
 
 ### 4.1 Core KSP Classes
 - **`KFSWExecutive` (`[KSPAddon(KSPAddon.Startup.Flight, false)]`)**: Manages active flight computers across loaded vessels, routes inter-CPU messages, manages shared IMGUI windows & `InputLockManager` locks, and coordinates file-watcher hot-reload. Subscribes to `GameEvents.onGameSceneLoadRequested` and `GameEvents.onHideUI` for deterministic cleanup.
-- **`ModuleKFSWCore` (`PartModule`)**: Attached via ModuleManager `.cfg` to probe cores, command pods, and dedicated kFSW avionics parts. Owns:
+- **`ModuleKFSWCore` (`PartModule`)**: Hosted on standalone `kFSW` Flight Computer parts under `GameData/kFSW/Parts/` (`kFSW-125 Inline Flight Computer` and `kFSW-R Radial Flight Computer`, placed under **Control** in the VAB/SPH rather than patched onto stock `ModuleCommand` pods/probes). Owns:
   - One `KwasmInstance` (isolated linear memory + fuel counter + generational handle table).
   - Virtual flash storage directory (`Flash` volume) + shared `Archive` access.
   - Per-CPU terminal ring buffer & command dispatcher.
@@ -195,16 +197,18 @@ Flight software must remain controllable even if guest code enters an infinite l
 
 ### Layer 1: Built-In Host Executive Commands (Always Available)
 Handled directly in C# by `ModuleKFSWCore` regardless of guest VM state:
-- `STATUS` — Displays VM state (`IDLE`, `RUNNING`, `PAUSED`, `FAULTED`, `BROWNOUT`), loaded `.wasm` hash/path, fuel used last tick / peak fuel, memory usage, and active control authority.
+- `STATUS` — Displays VM state (`IDLE`, `RUNNING`, `PAUSED`, `FAULTED`, `BROWNOUT`), loaded `.wasm` hash/path, CPU cycles used last tick / peak cycles, memory usage, and active control authority.
 - `LOAD <path>` — Loads a `.wasm` binary from `Archive` or `Flash` into the CPU (validates ABI version, calls `kfsw_init`).
 - `RELOAD [--keep-state | --clean]` — Hot-reloads the current `.wasm` file from disk, preserving serialized `State` by default (`--keep-state`) or starting fresh (`--clean`).
 - `HALT` — Immediately halts guest execution, zeroes buffered controls, releases cooked steering, transitions to `PAUSED`.
+- `RESUME` — Resumes execution of a `PAUSED` program after `HALT` (also available as a dynamic `HALT`/`RESUME` toggle button).
 - `REBOOT` — Destroys and recreates the `wasmi` store, clears all handles, clears transient state, runs boot file if configured.
 - `ABORT [reason]` — **Immediate host-level safety action**:
-  1. Queues invocation of optional guest `kfsw_on_abort(reason_ptr, reason_len)` with a dedicated emergency fuel budget (500k fuel).
+  1. Queues invocation of optional guest `kfsw_on_abort(reason_ptr, reason_len)` with a dedicated emergency cycle limit (500k cycles).
   2. If the guest returns `ABORT_HANDLED (1)`, the guest takes over abort guidance (e.g., launch escape tower / RTLS).
-  3. If the guest is `FAULTED`, traps, runs out of fuel, or returns `ABORT_UNHANDLED (0)`, the host immediately fires KSP's stock `KSPActionGroup.Abort` and cuts throttle to `0`.
-- `FUEL [budget]` — Inspects or overrides per-tick fuel budget.
+  3. If the guest is `FAULTED`, traps, exceeds its cycle limit, or returns `ABORT_UNHANDLED (0)`, the host immediately fires KSP's stock `KSPActionGroup.Abort` and cuts throttle to `0`.
+- `CYCLES [limit]` — Inspects or overrides per-tick CPU cycle limit (legacy alias: `FUEL`; backed by `wasmi` instruction fuel metering).
+- `CLEAR` — Clears the terminal log buffer.
 - `PARTS [filter]` — Lists parts on the current vessel (index, name, tag, stage) for quick discovery without compiling a `.wasm`.
 - `INSPECT <part_idx>` — Prints all `PartModule` names, `BaseField`s, `BaseEvent`s, and `BaseAction`s on a part (replaces kOS's REPL for discovering KSP reflection string names).
 - `TLM` — Prints a formatted live snapshot of key `TelemetryFrame` fields (altitude, orbit, velocity, attitude, mass, thrust, stage).
@@ -277,7 +281,7 @@ To fit naturally into KSP Career & Science modes, `ModuleKFSWCore` supports **ti
 - Scrollable monospace log ring buffer (color-coded by severity), command input bar with history (`Up`/`Down`), Tab-completion from the merged Layer 1 + Layer 2 manifest, and one-click **Reload `.wasm`** / **HALT** / **ABORT** buttons.
 - **Strict Input Locking:** Whenever the terminal text field has keyboard focus, applies `InputLockManager.SetControlLock(ControlTypes.ALL_SHIP_CONTROLS | ControlTypes.STAGING | ControlTypes.ACTIONS_ALL | ControlTypes.TIMEWARP, "kFSW_Terminal_" + id)`. Locks are cleared every frame when unfocused/hidden, AND unconditionally on `GameEvents.onHideUI` (`F2`), `GameEvents.onGameSceneLoadRequested`, `OnDisable()`, and `OnDestroy()`.
 - **File Watcher Hot-Reload:** Optional toggle polls the loaded `.wasm` file's last-write timestamp on the UI thread (debounced ~200 ms) and triggers `RELOAD --keep-state`.
-- **Compact Flight Strip & Fault Alerts:** A minimal collapsible status bar shows CPU state, loaded program, fuel % bar, the 1-line `ctx.set_status(...)` string, and `HALT`/`ABORT`/`RELOAD` buttons so players don't need the full terminal open during flight. On any `FAULTED`, `BROWNOUT`, or `OUT_OF_FUEL` transition, `kFSW` **always** emits a prominent red KSP `ScreenMessage` banner and tints the toolbar icon red even if the terminal is closed.
+- **Unified Collapsible Terminal / Flight Strip & Fault Alerts:** The terminal and compact flight strip are a single collapsible window (default opaque dark theme) toggled on/off by the `FW` toolbar button. Clicking `STRIP` collapses it into a 2-line status bar showing CPU state, program, CPU cycle % bar, `ctx.set_status(...)`, and `RELOAD`/`HALT|RESUME`/`ABORT`/`EXPAND`/`X`; hovering over the window locks camera scroll zoom. On any `FAULTED`, `BROWNOUT`, or `OUT_OF_FUEL` (displayed as `CPU CYCLES` / cycle limit exceeded) transition, `kFSW` **always** emits a prominent red KSP `ScreenMessage` banner and tints the toolbar icon red even if the window is closed.
 
 ### 9.2 Stretch Goal: User-Programmable Custom GUIs & Live Telemetry Plots
 Architected upfront as a **retained-mode widget tree** over the handle ABI:

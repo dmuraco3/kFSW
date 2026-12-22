@@ -11,9 +11,21 @@ name = "flight_full"
 version = "0.1.0"
 
 [[package]]
+name = "infinite_loop_test"
+version = "0.1.0"
+
+[[package]]
+name = "launchpad_sign_test"
+version = "0.1.0"
+
+[[package]]
 name = "mem_bomb_init"
 version = "0.1.0"
 
 [[package]]
 name = "minimal_no_optional"
+version = "0.1.0"
+
+[[package]]
+name = "telemetry_hello"
 version = "0.1.0"

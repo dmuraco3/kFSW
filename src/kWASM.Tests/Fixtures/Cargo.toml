@@ -5,6 +5,9 @@ members = [
     "bad_abi",
     "minimal_no_optional",
     "mem_bomb_init",
+    "telemetry_hello",
+    "launchpad_sign_test",
+    "infinite_loop_test",
 ]
 
 [profile.release]

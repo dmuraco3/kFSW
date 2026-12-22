@@ -23,6 +23,10 @@
       <HintPath>$(KspManagedDir)\UnityEngine.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="UnityEngine.AnimationModule">
+      <HintPath>$(KspManagedDir)\UnityEngine.AnimationModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>$(KspManagedDir)\UnityEngine.CoreModule.dll</HintPath>
       <Private>false</Private>
@@ -56,22 +60,37 @@
     <MakeDir Directories="$(RepoPluginDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(RepoPluginDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(TargetDir)kWASM.dll" DestinationFolder="$(RepoPluginDir)" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)kWASM.dll')" />
-    <MakeDir Directories="$(RepoPluginDir)\x86_64" Condition="Exists('$(TargetDir)x86_64\kwasm_native.dll') Or Exists('$(TargetDir)x86_64\libkwasm_native.so') Or Exists('$(TargetDir)x86_64\libkwasm_native.dylib')" />
-    <Copy SourceFiles="$(TargetDir)x86_64\kwasm_native.dll" DestinationFolder="$(RepoPluginDir)\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)x86_64\kwasm_native.dll')" />
-    <Copy SourceFiles="$(TargetDir)x86_64\libkwasm_native.so" DestinationFolder="$(RepoPluginDir)\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)x86_64\libkwasm_native.so')" />
-    <Copy SourceFiles="$(TargetDir)x86_64\libkwasm_native.dylib" DestinationFolder="$(RepoPluginDir)\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)x86_64\libkwasm_native.dylib')" />
+    <MakeDir Directories="$(RepoPluginDir)\PluginData\x86_64" Condition="Exists('$(TargetDir)PluginData\x86_64\kwasm_native.dll') Or Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.so') Or Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.dylib')" />
+    <Copy SourceFiles="$(TargetDir)PluginData\x86_64\kwasm_native.dll" DestinationFolder="$(RepoPluginDir)\PluginData\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)PluginData\x86_64\kwasm_native.dll')" />
+    <Copy SourceFiles="$(TargetDir)PluginData\x86_64\libkwasm_native.so" DestinationFolder="$(RepoPluginDir)\PluginData\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.so')" />
+    <Copy SourceFiles="$(TargetDir)PluginData\x86_64\libkwasm_native.dylib" DestinationFolder="$(RepoPluginDir)\PluginData\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.dylib')" />
   </Target>
 
-  <Target Name="DeployToKspDev" AfterTargets="CopyToRepoGameData" Condition="'$(DeployToKsp)' == 'true'">
+  <Target Name="DeployToKspDev" AfterTargets="CopyToRepoGameData" Condition="'$(DeployToKsp)' == 'true' And Exists('$(KspInstallDir)')">
     <PropertyGroup>
-      <KspPluginDir>$(KspInstallDir)\GameData\kFSW\Plugins</KspPluginDir>
+      <KspGameDataDir>$(KspInstallDir)\GameData\kFSW</KspGameDataDir>
+      <KspPluginDir>$(KspGameDataDir)\Plugins</KspPluginDir>
+      <KspPartsDir>$(KspGameDataDir)\Parts</KspPartsDir>
+      <KspFlightSoftwareDir>$(KspGameDataDir)\FlightSoftware</KspFlightSoftwareDir>
+      <RepoPartsDir>$(MSBuildThisFileDirectory)..\..\GameData\kFSW\Parts</RepoPartsDir>
+      <RepoFlightSoftwareDir>$(MSBuildThisFileDirectory)..\..\GameData\kFSW\FlightSoftware</RepoFlightSoftwareDir>
     </PropertyGroup>
-    <MakeDir Directories="$(KspPluginDir)" />
+    <ItemGroup>
+      <KfswPartFiles Include="$(RepoPartsDir)\*.cfg" />
+      <KfswStarterWasmFiles Include="$(RepoFlightSoftwareDir)\*.wasm" />
+    </ItemGroup>
+    <MakeDir Directories="$(KspPluginDir);$(KspPartsDir);$(KspFlightSoftwareDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(KspPluginDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(TargetDir)kWASM.dll" DestinationFolder="$(KspPluginDir)" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)kWASM.dll')" />
-    <MakeDir Directories="$(KspPluginDir)\x86_64" Condition="Exists('$(TargetDir)x86_64\kwasm_native.dll') Or Exists('$(TargetDir)x86_64\libkwasm_native.so') Or Exists('$(TargetDir)x86_64\libkwasm_native.dylib')" />
-    <Copy SourceFiles="$(TargetDir)x86_64\kwasm_native.dll" DestinationFolder="$(KspPluginDir)\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)x86_64\kwasm_native.dll')" />
-    <Copy SourceFiles="$(TargetDir)x86_64\libkwasm_native.so" DestinationFolder="$(KspPluginDir)\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)x86_64\libkwasm_native.so')" />
-    <Copy SourceFiles="$(TargetDir)x86_64\libkwasm_native.dylib" DestinationFolder="$(KspPluginDir)\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)x86_64\libkwasm_native.dylib')" />
+    <MakeDir Directories="$(KspPluginDir)\PluginData\x86_64" Condition="Exists('$(TargetDir)PluginData\x86_64\kwasm_native.dll') Or Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.so') Or Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.dylib')" />
+    <Copy SourceFiles="$(TargetDir)PluginData\x86_64\kwasm_native.dll" DestinationFolder="$(KspPluginDir)\PluginData\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)PluginData\x86_64\kwasm_native.dll')" />
+    <Copy SourceFiles="$(TargetDir)PluginData\x86_64\libkwasm_native.so" DestinationFolder="$(KspPluginDir)\PluginData\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.so')" />
+    <Copy SourceFiles="$(TargetDir)PluginData\x86_64\libkwasm_native.dylib" DestinationFolder="$(KspPluginDir)\PluginData\x86_64" SkipUnchangedFiles="true" Condition="Exists('$(TargetDir)PluginData\x86_64\libkwasm_native.dylib')" />
+    <Copy SourceFiles="@(KfswPartFiles)" DestinationFolder="$(KspPartsDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(KfswStarterWasmFiles)" DestinationFolder="$(KspFlightSoftwareDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="WarnMissingKspInstallDir" AfterTargets="CopyToRepoGameData" Condition="'$(DeployToKsp)' == 'true' And !Exists('$(KspInstallDir)')">
+    <Warning Text="DeployToKsp is true, but KspInstallDir '$(KspInstallDir)' does not exist; skipping KSP deployment." />
   </Target>
 </Project>

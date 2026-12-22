@@ -3,6 +3,8 @@ $ErrorActionPreference = "Stop"
 $fixturesDir = $PSScriptRoot
 $releaseDir = Join-Path $fixturesDir "target\wasm32-unknown-unknown\release"
 $binDir = Join-Path $fixturesDir "bin"
+$repoRoot = (Resolve-Path (Join-Path $fixturesDir "..\..\..")).Path
+$flightSoftwareDir = Join-Path $repoRoot "GameData\kFSW\FlightSoftware"
 
 $prevRustFlags = $env:RUSTFLAGS
 $prevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
@@ -12,8 +14,8 @@ try {
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
 
-    Write-Host "Building flight_full, bad_abi, and minimal_no_optional..."
-    cargo build --target wasm32-unknown-unknown --release --offline -p flight_full -p bad_abi -p minimal_no_optional
+    Write-Host "Building standard test and starter fixtures..."
+    cargo build --target wasm32-unknown-unknown --release --offline -p flight_full -p bad_abi -p minimal_no_optional -p telemetry_hello -p launchpad_sign_test -p infinite_loop_test
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed for standard fixtures with exit code $LASTEXITCODE."
     }
@@ -26,12 +28,16 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $flightSoftwareDir | Out-Null
 
     $artifacts = @(
         "flight_full.wasm",
         "bad_abi.wasm",
         "minimal_no_optional.wasm",
-        "mem_bomb_init.wasm"
+        "mem_bomb_init.wasm",
+        "telemetry_hello.wasm",
+        "launchpad_sign_test.wasm",
+        "infinite_loop_test.wasm"
     )
 
     foreach ($name in $artifacts) {
@@ -42,7 +48,21 @@ try {
         $dst = Join-Path $binDir $name
         Copy-Item -Force -Path $src -Destination $dst
         $size = (Get-Item $dst).Length
-        Write-Host "Copied $name ($size bytes)"
+        Write-Host "Copied $name -> Fixtures/bin ($size bytes)"
+    }
+
+    $starterArtifacts = @(
+        "telemetry_hello.wasm",
+        "launchpad_sign_test.wasm",
+        "infinite_loop_test.wasm"
+    )
+
+    foreach ($name in $starterArtifacts) {
+        $src = Join-Path $releaseDir $name
+        $dst = Join-Path $flightSoftwareDir $name
+        Copy-Item -Force -Path $src -Destination $dst
+        $size = (Get-Item $dst).Length
+        Write-Host "Copied $name -> GameData/kFSW/FlightSoftware ($size bytes)"
     }
 }
 finally {

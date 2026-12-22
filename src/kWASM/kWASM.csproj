@@ -1,26 +1,30 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- netstandard2.0 works cleanly in both KSP 1.12.5 (.NET 4.7.2 Mono) and .NET 8 tests -->
-    <TargetFramework>netstandard2.0</TargetFramework>
+    <!-- Multi-target net472 (pure .NET Framework for KSP 1.12.5 Mono, zero netstandard.dll ref) and net8.0 (tests) -->
+    <TargetFrameworks>net472;net8.0</TargetFrameworks>
     <RootNamespace>kWASM</RootNamespace>
     <AssemblyName>kWASM</AssemblyName>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <KwasmNativeReleaseDir Condition="'$(KwasmNativeReleaseDir)' == ''">$(MSBuildThisFileDirectory)..\kWASM.Native\target\release</KwasmNativeReleaseDir>
   </PropertyGroup>
 
+  <ItemGroup Condition="'$(TargetFramework)' == 'net472'">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
   <ItemGroup>
     <Content Include="$(KwasmNativeReleaseDir)\kwasm_native.dll" Condition="Exists('$(KwasmNativeReleaseDir)\kwasm_native.dll')">
-      <Link>x86_64\kwasm_native.dll</Link>
+      <Link>PluginData\x86_64\kwasm_native.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
     <Content Include="$(KwasmNativeReleaseDir)\libkwasm_native.so" Condition="Exists('$(KwasmNativeReleaseDir)\libkwasm_native.so')">
-      <Link>x86_64\libkwasm_native.so</Link>
+      <Link>PluginData\x86_64\libkwasm_native.so</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
     <Content Include="$(KwasmNativeReleaseDir)\libkwasm_native.dylib" Condition="Exists('$(KwasmNativeReleaseDir)\libkwasm_native.dylib')">
-      <Link>x86_64\libkwasm_native.dylib</Link>
+      <Link>PluginData\x86_64\libkwasm_native.dylib</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>

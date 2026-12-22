@@ -1,0 +1,1499 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using kFSW.Config;
+using kFSW.Core;
+using kFSW.Executive;
+using kFSW.Flight;
+using kWASM.Abi;
+using kWASM.Abstractions;
+using UnityEngine;
+
+namespace kFSW.Parts
+{
+    /// <summary>
+    /// Onboard kFSW flight computer <see cref="PartModule"/> hosting an isolated, fuel-metered WASM VM instance.
+    /// </summary>
+    public sealed class ModuleKFSWCore : PartModule
+    {
+        private const int MaxQueuedActions = 64;
+        private const int IdleSampleIntervalTicks = 24;
+        private const long MaxWasmFileBytes = 16L * 1024 * 1024;
+        private const string HexAlphabet = "0123456789abcdef";
+
+        private enum PendingActionKind
+        {
+            Load,
+            Reload,
+            Halt,
+            Resume,
+            Reboot,
+            Abort,
+            GuestCommand,
+        }
+
+        private readonly struct PendingAction
+        {
+            public readonly PendingActionKind Kind;
+            public readonly string Text;
+            public readonly bool KeepState;
+            public readonly ulong Value;
+
+            public PendingAction(PendingActionKind kind, string text = "", bool keepState = false, ulong value = 0UL)
+            {
+                Kind = kind;
+                Text = text;
+                KeepState = keepState;
+                Value = value;
+            }
+        }
+
+        [KSPField(isPersistant = true, guiActive = false, guiActiveEditor = true, guiName = "kFSW Boot File")]
+        [UI_ChooseOption(scene = UI_Scene.Editor)]
+        public string bootFile = string.Empty;
+
+        [KSPField(isPersistant = true, guiActive = true, guiActiveEditor = false, guiName = "kFSW CPU Tag")]
+        public string cpuTag = string.Empty;
+
+        [KSPField(isPersistant = true, guiActive = true, guiActiveEditor = true, guiName = "kFSW Core")]
+        [UI_Toggle(disabledText = "Disabled", enabledText = "Enabled", scene = UI_Scene.All)]
+        public bool coreEnabled = true;
+
+        [KSPField(isPersistant = true)]
+        public string programPath = string.Empty;
+
+        [KSPField(isPersistant = true)]
+        public string programSha256 = string.Empty;
+
+        [KSPField(isPersistant = true)]
+        public double ecPerSecond = 0.05;
+
+        // KSP ConfigNode does not reliably persist ulong; store as invariant decimal string.
+        [KSPField(isPersistant = true)]
+        public string fuelBudgetStr = "2000000";
+
+        [KSPField(isPersistant = true)]
+        public bool autoReloadOnRevert = true;
+
+        [KSPField(isPersistant = true)]
+        public bool hotReloadEnabled = false;
+
+        private readonly TelemetrySampler _sampler = new TelemetrySampler();
+        private readonly FlightControlInjector _injector = new FlightControlInjector();
+        private readonly object _queueLock = new object();
+        private readonly LinkedList<PendingAction> _actionQueue = new LinkedList<PendingAction>();
+        private readonly List<PendingAction> _deferredActions = new List<PendingAction>(4);
+        private readonly List<string> _bootOptionsScratch = new List<string>(16);
+        private readonly List<string> _bootDisplaysScratch = new List<string>(16);
+
+        private KFSWHostDispatcher? _dispatcher;
+        private IKwasmModule? _module;
+        private IKwasmInstance? _instance;
+        private byte[]? _commandInputBuffer;
+        private byte[]? _scratchBuffer;
+
+        private Vessel? _boundVessel;
+        private bool _gameEventsSubscribed;
+        private bool _registeredWithExecutive;
+        private bool _cleanedUp;
+        private bool _executing;
+        private bool _wasPacked;
+        private bool _resumedFromWarpPending;
+        private bool _lastCoreEnabled = true;
+
+        private ulong _fuelBudget = KwasmAbiConstants.DefaultFuelBudget;
+        private ulong _lastFuelUsed;
+        private ulong _peakFuelUsed;
+        private uint _tickCount;
+        private int _idleSampleCountdown;
+
+        private VmState _preBrownoutState = VmState.Running;
+        private FaultKind _lastFaultKind = FaultKind.None;
+        private string _lastError = string.Empty;
+        private string _statusLine = string.Empty;
+        private string _commandManifestJson = string.Empty;
+        private ControlAuthority _controlAuthority = ControlAuthority.Passive;
+        private TelemetryFrame _lastTelemetry = TelemetryFrame.Create();
+        private ControlCommand _command = ControlCommand.Create();
+        private DateTime _lastLoadedFileWriteUtc = DateTime.MinValue;
+
+        public string CpuTag => cpuTag;
+
+        public string DisplayName
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(cpuTag))
+                {
+                    return cpuTag;
+                }
+
+                if (part != null && part.partInfo != null && !string.IsNullOrEmpty(part.partInfo.title))
+                {
+                    return part.partInfo.title + " #" + PartFlightId;
+                }
+
+                return "kFSW Core #" + PartFlightId;
+            }
+        }
+
+        public string BootFile
+        {
+            get => bootFile;
+            set => bootFile = value ?? string.Empty;
+        }
+
+        public bool CoreEnabled => coreEnabled;
+
+        public bool AutoReloadOnRevert
+        {
+            get => autoReloadOnRevert;
+            set => autoReloadOnRevert = value;
+        }
+
+        public bool HotReloadEnabled
+        {
+            get => hotReloadEnabled;
+            set => hotReloadEnabled = value;
+        }
+
+        public double EcPerSecond => ecPerSecond;
+
+        public ulong FuelBudget => _fuelBudget;
+
+        public ulong LastFuelUsed => _lastFuelUsed;
+
+        public ulong PeakFuelUsed => _peakFuelUsed;
+
+        public VmState State { get; private set; } = VmState.Idle;
+
+        public FaultKind LastFaultKind => _lastFaultKind;
+
+        public string LastError => _lastError;
+
+        public string LoadedProgramPath => programPath;
+
+        public string LoadedProgramSha256 => programSha256;
+
+        public string StatusLine => _statusLine;
+
+        public string CommandManifestJson => _commandManifestJson;
+
+        public bool HasControlAuthority => _controlAuthority == ControlAuthority.Active;
+
+        public TelemetryFrame LastTelemetry => _lastTelemetry;
+
+        public LogRingBuffer LogBuffer { get; } = new LogRingBuffer(512);
+
+        public Vessel? CurrentVessel => _boundVessel ?? vessel;
+
+        public uint PartFlightId => part != null ? part.flightID : 0u;
+
+        public bool IsFaultedOrBrownout => State == VmState.Faulted || State == VmState.Brownout;
+
+        public double CurrentMet => _boundVessel != null
+            ? TelemetryMath.SafeDouble(_boundVessel.missionTime)
+            : (vessel != null ? TelemetryMath.SafeDouble(vessel.missionTime) : 0.0);
+
+        public DateTime LastLoadedFileWriteUtc => _lastLoadedFileWriteUtc;
+
+        public override void OnLoad(ConfigNode node)
+        {
+            base.OnLoad(node);
+            // Strictly metadata only: never touch vessel, KFSWExecutive, or KwasmInstance in OnLoad.
+            bootFile ??= string.Empty;
+            cpuTag ??= string.Empty;
+            programPath ??= string.Empty;
+            programSha256 ??= string.Empty;
+            _fuelBudget = ParseFuelBudget(fuelBudgetStr);
+            fuelBudgetStr = _fuelBudget.ToString(CultureInfo.InvariantCulture);
+
+            if (ecPerSecond < 0.0 || double.IsNaN(ecPerSecond) || double.IsInfinity(ecPerSecond))
+            {
+                ecPerSecond = 0.05;
+            }
+        }
+
+        public override void OnSave(ConfigNode node)
+        {
+            fuelBudgetStr = _fuelBudget.ToString(CultureInfo.InvariantCulture);
+            base.OnSave(node);
+            // M3 hook: persist stateBase64 / stateSchemaVersion / vmState for Running/Paused VMs
+            // (and retain the last good cached stateBase64 when Faulted).
+        }
+
+        public override void OnStart(StartState state)
+        {
+            base.OnStart(state);
+            _cleanedUp = false;
+            bootFile ??= string.Empty;
+            cpuTag ??= string.Empty;
+            programPath ??= string.Empty;
+            programSha256 ??= string.Empty;
+            _fuelBudget = ParseFuelBudget(fuelBudgetStr);
+            _lastCoreEnabled = coreEnabled;
+
+            if (state == StartState.Editor || HighLogic.LoadedSceneIsEditor)
+            {
+                try
+                {
+                    ApplyBootFileChooserOptions();
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[kFSW] Failed to initialize boot file selector in editor: " + ex.Message);
+                }
+
+                return;
+            }
+
+            if (!HighLogic.LoadedSceneIsFlight || vessel == null)
+            {
+                return;
+            }
+
+            EnsureBuffers();
+            _dispatcher ??= new KFSWHostDispatcher(this);
+
+            SubscribeGameEvents();
+            BindVessel(vessel);
+            TryRegisterExecutive();
+
+            if (coreEnabled)
+            {
+                TryEnqueueAutoLoad();
+            }
+        }
+
+        public void SetControlAuthority(ControlAuthority authority)
+        {
+            if (_controlAuthority == authority)
+            {
+                return;
+            }
+
+            _controlAuthority = authority;
+            if (authority != ControlAuthority.Active)
+            {
+                _injector.Release(_boundVessel, false);
+            }
+        }
+
+        public void EnqueueLoad(string pathOrName, bool keepState = false)
+        {
+            EnqueueAction(new PendingAction(PendingActionKind.Load, pathOrName ?? string.Empty, keepState));
+        }
+
+        public void EnqueueReload(bool keepState)
+        {
+            EnqueueAction(new PendingAction(PendingActionKind.Reload, string.Empty, keepState));
+        }
+
+        public void EnqueueHalt()
+        {
+            EnqueueAction(new PendingAction(PendingActionKind.Halt));
+        }
+
+        public void EnqueueResume()
+        {
+            EnqueueAction(new PendingAction(PendingActionKind.Resume));
+        }
+
+        public void EnqueueReboot()
+        {
+            EnqueueAction(new PendingAction(PendingActionKind.Reboot));
+        }
+
+        public void EnqueueAbort(string reason)
+        {
+            EnqueueAction(new PendingAction(PendingActionKind.Abort, reason ?? string.Empty));
+        }
+
+        public void EnqueueGuestCommand(string commandLine)
+        {
+            EnqueueAction(new PendingAction(PendingActionKind.GuestCommand, commandLine ?? string.Empty));
+        }
+
+        public void SetFuelBudget(ulong budget)
+        {
+            if (budget == 0UL)
+            {
+                LogBuffer.Add(LogLevel.Warn, "CPU cycle limit must be greater than 0.", CurrentMet);
+                return;
+            }
+
+            _fuelBudget = budget;
+            fuelBudgetStr = _fuelBudget.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public void Log(LogLevel level, string message)
+        {
+            LogBuffer.Add(level, message ?? string.Empty, CurrentMet);
+        }
+
+        public void SetStatusLine(string text)
+        {
+            _statusLine = KFSWHostDispatcher.SanitizeSingleLine(text, 160);
+        }
+
+        private void Update()
+        {
+            if (_cleanedUp || !HighLogic.LoadedSceneIsFlight)
+            {
+                return;
+            }
+
+            TryRegisterExecutive();
+
+            if (vessel != null && vessel != _boundVessel)
+            {
+                Vessel? oldVessel = _boundVessel;
+                BindVessel(vessel);
+                KFSWExecutive.Instance?.OnCoreVesselChanged(this, oldVessel, vessel);
+            }
+
+            if (coreEnabled != _lastCoreEnabled)
+            {
+                HandleCoreEnabledChanged();
+            }
+
+            // Drain non-guest actions when physics ticking is paused or vessel is packed/unloaded.
+            if (Time.timeScale == 0f || vessel == null || !vessel.loaded || vessel.packed)
+            {
+                DrainPendingActions(allowGuestCalls: false);
+            }
+        }
+
+        private void FixedUpdate()
+        {
+            if (_cleanedUp || !HighLogic.LoadedSceneIsFlight || vessel == null)
+            {
+                return;
+            }
+
+            TryRegisterExecutive();
+
+            if (coreEnabled != _lastCoreEnabled)
+            {
+                HandleCoreEnabledChanged();
+            }
+
+            if (vessel != _boundVessel)
+            {
+                Vessel? oldVessel = _boundVessel;
+                BindVessel(vessel);
+                KFSWExecutive.Instance?.OnCoreVesselChanged(this, oldVessel, vessel);
+            }
+
+            if (!vessel.loaded)
+            {
+                return;
+            }
+
+            bool isPacked = vessel.packed;
+            if (_wasPacked && !isPacked)
+            {
+                _resumedFromWarpPending = true;
+            }
+
+            _wasPacked = isPacked;
+            if (isPacked)
+            {
+                return;
+            }
+
+            DrainPendingActions(allowGuestCalls: coreEnabled && State != VmState.Brownout);
+
+            if (!UpdatePowerState())
+            {
+                SampleThrottled(vessel);
+                return;
+            }
+
+            if (!coreEnabled || State != VmState.Running || _instance == null)
+            {
+                SampleThrottled(vessel);
+                return;
+            }
+
+            _idleSampleCountdown = 0;
+
+            _executing = true;
+            try
+            {
+                bool resumedFromWarp = _resumedFromWarpPending;
+                _resumedFromWarpPending = false;
+
+                _sampler.Sample(vessel, _tickCount, HasControlAuthority, resumedFromWarp, ref _lastTelemetry);
+                TelemetryMath.ZeroCommandFailSafe(ref _command);
+
+                KwasmStatus status = _instance.Tick(ref _lastTelemetry, ref _command, _fuelBudget, out ulong fuelUsed);
+                _lastFuelUsed = fuelUsed;
+                if (fuelUsed > _peakFuelUsed)
+                {
+                    _peakFuelUsed = fuelUsed;
+                }
+
+                _tickCount++;
+
+                if (status == KwasmStatus.Ok)
+                {
+                    TelemetryMath.SanitizeControlCommand(ref _command);
+                    if (HasControlAuthority)
+                    {
+                        _injector.SetPendingCommand(ref _command);
+                        _injector.ApplyDiscreteActions(vessel, ref _command);
+                    }
+                    else
+                    {
+                        _injector.Release(vessel, false);
+                    }
+                }
+                else
+                {
+                    HandleVmFault(status, _instance.LastError);
+                }
+            }
+            catch (Exception ex)
+            {
+                TransitionToFault(FaultKind.RuntimeError, "Tick exception: " + ex.Message);
+            }
+            finally
+            {
+                _executing = false;
+            }
+        }
+
+        private void OnFlyByWire(FlightCtrlState state)
+        {
+            if (_cleanedUp || _boundVessel == null || state == null)
+            {
+                return;
+            }
+
+            _injector.ApplyFlyByWire(_boundVessel, state, coreEnabled && State == VmState.Running && HasControlAuthority);
+        }
+
+        private void HandleCoreEnabledChanged()
+        {
+            _lastCoreEnabled = coreEnabled;
+            if (!coreEnabled)
+            {
+                _resumedFromWarpPending = false;
+                _injector.Release(_boundVessel, true);
+                if (State == VmState.Running || State == VmState.Brownout)
+                {
+                    State = _instance != null ? VmState.Paused : VmState.Idle;
+                }
+
+                LogBuffer.Add(LogLevel.Info, "Core disabled.", CurrentMet);
+                if (_boundVessel != null)
+                {
+                    KFSWExecutive.Instance?.RecomputeControlAuthority(_boundVessel);
+                }
+            }
+            else
+            {
+                LogBuffer.Add(LogLevel.Info, "Core enabled.", CurrentMet);
+                if (_boundVessel != null)
+                {
+                    KFSWExecutive.Instance?.RecomputeControlAuthority(_boundVessel);
+                }
+
+                if (State == VmState.Idle && _instance == null)
+                {
+                    TryEnqueueAutoLoad();
+                }
+            }
+        }
+
+        private void TryEnqueueAutoLoad()
+        {
+            if (!string.IsNullOrEmpty(programPath) &&
+                autoReloadOnRevert &&
+                ArchiveSettings.TryResolveWasmPath(programPath, out string resolvedPath, out _))
+            {
+                EnqueueLoad(resolvedPath, false);
+            }
+            else if (!string.IsNullOrEmpty(bootFile))
+            {
+                EnqueueLoad(bootFile, false);
+            }
+        }
+
+        private void SampleThrottled(Vessel targetVessel)
+        {
+            if (_idleSampleCountdown <= 0)
+            {
+                _sampler.Sample(targetVessel, _tickCount, HasControlAuthority, false, ref _lastTelemetry);
+                _idleSampleCountdown = IdleSampleIntervalTicks;
+            }
+            else
+            {
+                _idleSampleCountdown--;
+            }
+        }
+
+        internal void OnSiblingStockAbort(Vessel targetVessel)
+        {
+            _injector.Release(targetVessel, true);
+            if (State == VmState.Running)
+            {
+                State = _instance != null ? VmState.Paused : VmState.Idle;
+            }
+        }
+
+        /// <summary>
+        /// Enforces the idle/active ElectricCharge policy. Returns <c>true</c> if the CPU has power to run.
+        /// </summary>
+        private bool UpdatePowerState()
+        {
+            if (!coreEnabled)
+            {
+                return false;
+            }
+
+            if (State == VmState.Idle || State == VmState.Faulted)
+            {
+                // IDLE draws strictly 0 EC/s; FAULTED also draws 0 EC/s.
+                return false;
+            }
+
+            double dt = TelemetryMath.SafeDouble(TimeWarp.fixedDeltaTime);
+            double demand = (ecPerSecond > 0.0 && dt > 0.0) ? ecPerSecond * dt : 0.0;
+
+            if (!_sampler.TryGetElectricChargeId(out int ecId))
+            {
+                return State != VmState.Brownout;
+            }
+
+            if (State == VmState.Running || State == VmState.Paused)
+            {
+                if (demand <= 0.0)
+                {
+                    return true;
+                }
+
+                double received = part != null ? part.RequestResource(ecId, demand) : demand;
+                if (received < demand * 0.5 && vessel != null)
+                {
+                    vessel.GetConnectedResourceTotals(ecId, out double avail, out _, true);
+                    if (avail <= 1e-6)
+                    {
+                        _preBrownoutState = State;
+                        State = VmState.Brownout;
+                        _lastFaultKind = FaultKind.Brownout;
+                        _lastError = "ElectricCharge depleted";
+                        _injector.Release(_boundVessel, true);
+                        LogBuffer.Add(LogLevel.Error, "Brownout: ElectricCharge depleted.", CurrentMet);
+                        KFSWExecutive.Instance?.NotifyFault(this, FaultKind.Brownout, _lastError);
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            // VmState.Brownout: probe for recovery.
+            if (vessel != null)
+            {
+                vessel.GetConnectedResourceTotals(ecId, out double avail, out _, true);
+                double threshold = Math.Max(ecPerSecond * 2.0, 0.1);
+                if (avail > threshold)
+                {
+                    State = _instance == null
+                        ? VmState.Idle
+                        : (_preBrownoutState == VmState.Paused ? VmState.Paused : VmState.Running);
+                    _lastFaultKind = FaultKind.None;
+                    _lastError = string.Empty;
+                    KFSWExecutive.Instance?.ClearFault(this);
+                    LogBuffer.Add(LogLevel.Info, "Power restored; resuming.", CurrentMet);
+                    return State == VmState.Running;
+                }
+            }
+
+            return false;
+        }
+
+        private void DrainPendingActions(bool allowGuestCalls)
+        {
+            if (_executing)
+            {
+                return;
+            }
+
+            _executing = true;
+            _deferredActions.Clear();
+            try
+            {
+                while (true)
+                {
+                    PendingAction action;
+                    lock (_queueLock)
+                    {
+                        if (_actionQueue.Count == 0 || _actionQueue.First == null)
+                        {
+                            break;
+                        }
+
+                        action = _actionQueue.First.Value;
+                        _actionQueue.RemoveFirst();
+                    }
+
+                    bool requiresExecutive = action.Kind == PendingActionKind.Load
+                        || action.Kind == PendingActionKind.Reload
+                        || action.Kind == PendingActionKind.Reboot;
+                    if (requiresExecutive && KFSWExecutive.Instance == null)
+                    {
+                        _deferredActions.Add(action);
+                        continue;
+                    }
+
+                    if (action.Kind == PendingActionKind.GuestCommand)
+                    {
+                        if (State == VmState.Brownout)
+                        {
+                            LogBuffer.Add(LogLevel.Warn, "Command rejected: CPU in BROWNOUT.", CurrentMet);
+                            continue;
+                        }
+
+                        if (!allowGuestCalls)
+                        {
+                            _deferredActions.Add(action);
+                            continue;
+                        }
+                    }
+
+                    ExecuteAction(action, allowGuestCalls);
+                }
+            }
+            finally
+            {
+                if (_deferredActions.Count > 0)
+                {
+                    lock (_queueLock)
+                    {
+                        for (int i = _deferredActions.Count - 1; i >= 0; i--)
+                        {
+                            _actionQueue.AddFirst(_deferredActions[i]);
+                        }
+                    }
+
+                    _deferredActions.Clear();
+                }
+
+                _executing = false;
+            }
+        }
+
+        private void ExecuteAction(PendingAction action, bool allowGuestCalls)
+        {
+            switch (action.Kind)
+            {
+                case PendingActionKind.Load:
+                    LoadProgram(action.Text, action.KeepState);
+                    break;
+
+                case PendingActionKind.Reload:
+                {
+                    string target = !string.IsNullOrEmpty(programPath) ? programPath : bootFile;
+                    if (string.IsNullOrEmpty(target))
+                    {
+                        LogBuffer.Add(LogLevel.Warn, "Reload ignored: no program or boot file configured.", CurrentMet);
+                        return;
+                    }
+
+                    LoadProgram(target, action.KeepState);
+                    break;
+                }
+
+                case PendingActionKind.Halt:
+                    ExecuteHalt();
+                    break;
+
+                case PendingActionKind.Resume:
+                    ExecuteResume();
+                    break;
+
+                case PendingActionKind.Reboot:
+                    ExecuteReboot();
+                    break;
+
+                case PendingActionKind.Abort:
+                    ExecuteAbort(action.Text, allowGuestCalls);
+                    break;
+
+                case PendingActionKind.GuestCommand:
+                    ExecuteGuestCommand(action.Text);
+                    break;
+            }
+        }
+
+        private void HandleLoadFailure(string message)
+        {
+            bool hasHealthyVm = _instance != null && State != VmState.Faulted;
+            if (hasHealthyVm)
+            {
+                LogBuffer.Add(LogLevel.Error, "Load failed (keeping current program): " + message, CurrentMet);
+            }
+            else
+            {
+                TransitionToFault(FaultKind.LoadError, message);
+            }
+        }
+
+        private void LoadProgram(string pathOrName, bool keepState)
+        {
+            if (!coreEnabled)
+            {
+                LogBuffer.Add(LogLevel.Warn, "Core is disabled; enable core before loading.", CurrentMet);
+                return;
+            }
+
+            if (!ArchiveSettings.TryResolveWasmPath(pathOrName, out string fullPath, out string resolveError))
+            {
+                HandleLoadFailure(string.IsNullOrEmpty(resolveError) ? "Failed to resolve WASM path." : resolveError);
+                return;
+            }
+
+            KFSWExecutive? exec = KFSWExecutive.Instance;
+            if (exec == null)
+            {
+                HandleLoadFailure("KFSWExecutive is not initialized.");
+                return;
+            }
+
+            IKwasmEngine? engine = exec.Engine;
+            if (engine == null)
+            {
+                string reason = string.IsNullOrEmpty(exec.EngineLoadError) ? "WASM engine is unavailable." : exec.EngineLoadError;
+                HandleLoadFailure(reason);
+                return;
+            }
+
+            IKwasmModule? newModule = null;
+            IKwasmInstance? newInstance = null;
+            try
+            {
+                FileInfo info = new FileInfo(fullPath);
+                if (!info.Exists)
+                {
+                    HandleLoadFailure("WASM file not found: " + fullPath);
+                    return;
+                }
+
+                if (info.Length > MaxWasmFileBytes)
+                {
+                    HandleLoadFailure("WASM file exceeds 16 MiB limit (" + info.Length.ToString(CultureInfo.InvariantCulture) + " B).");
+                    return;
+                }
+
+                if (info.Length < 4L)
+                {
+                    HandleLoadFailure("File is too small to be a valid WASM module.");
+                    return;
+                }
+
+                byte[] wasmBytes;
+                using (FileStream fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length > MaxWasmFileBytes || fs.Length < 4L)
+                    {
+                        HandleLoadFailure("Invalid WASM file size (" + fs.Length.ToString(CultureInfo.InvariantCulture) + " B).");
+                        return;
+                    }
+
+                    wasmBytes = new byte[fs.Length];
+                    int offset = 0;
+                    while (offset < wasmBytes.Length)
+                    {
+                        int read = fs.Read(wasmBytes, offset, wasmBytes.Length - offset);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+
+                        offset += read;
+                    }
+
+                    if (offset < 4 ||
+                        wasmBytes[0] != 0x00 ||
+                        wasmBytes[1] != 0x61 ||
+                        wasmBytes[2] != 0x73 ||
+                        wasmBytes[3] != 0x6D)
+                    {
+                        HandleLoadFailure("Invalid WASM magic header (expected \\0asm).");
+                        return;
+                    }
+
+                    if (offset != wasmBytes.Length)
+                    {
+                        Array.Resize(ref wasmBytes, offset);
+                    }
+                }
+
+                string sha256 = ComputeSha256Hex(wasmBytes);
+                DateTime writeUtc = File.GetLastWriteTimeUtc(fullPath);
+
+                EnsureBuffers();
+                _dispatcher ??= new KFSWHostDispatcher(this);
+
+                newModule = engine.CompileModule(wasmBytes);
+                newInstance = engine.Instantiate(newModule, _dispatcher, KwasmAbiConstants.DefaultMaxMemoryBytes);
+
+                VmState priorState = State;
+                bool hadExistingInstance = _instance != null;
+                bool restored = false;
+                if (keepState && _instance != null && priorState != VmState.Faulted && priorState != VmState.Idle)
+                {
+                    int savedLen = _instance.SaveState(_scratchBuffer!, out uint schemaVersion, KwasmAbiConstants.EmergencyFuelBudget);
+                    if (savedLen > 0)
+                    {
+                        KwasmStatus loadStatus = newInstance.LoadState(_scratchBuffer!, savedLen, schemaVersion, KwasmAbiConstants.EmergencyFuelBudget);
+                        if (loadStatus == KwasmStatus.Ok)
+                        {
+                            restored = true;
+                            LogBuffer.Add(LogLevel.Info, "State preserved across reload (" + savedLen + " B, schema v" + schemaVersion + ").", CurrentMet);
+                        }
+                        else
+                        {
+                            LogBuffer.Add(LogLevel.Warn, "State restore failed (" + loadStatus + "); falling back to kfsw_init.", CurrentMet);
+                        }
+                    }
+                    else if (savedLen == (int)KwasmStatus.MissingExport || savedLen == 0)
+                    {
+                        LogBuffer.Add(LogLevel.Info, "No saved state available; calling kfsw_init.", CurrentMet);
+                    }
+                    else
+                    {
+                        LogBuffer.Add(LogLevel.Warn, "kfsw_save_state returned " + savedLen + "; falling back to kfsw_init.", CurrentMet);
+                    }
+                }
+
+                if (!restored)
+                {
+                    KwasmStatus initStatus = newInstance.Init(KwasmAbiConstants.EmergencyFuelBudget, out ulong initFuel);
+                    _lastFuelUsed = initFuel;
+                    if (initFuel > _peakFuelUsed)
+                    {
+                        _peakFuelUsed = initFuel;
+                    }
+
+                    if (initStatus != KwasmStatus.Ok && initStatus != KwasmStatus.MissingExport)
+                    {
+                        string err = string.IsNullOrEmpty(newInstance.LastError)
+                            ? "kfsw_init failed: " + initStatus
+                            : "kfsw_init failed (" + initStatus + "): " + newInstance.LastError;
+                        DisposeInstance(ref newInstance);
+                        DisposeModule(ref newModule);
+                        HandleLoadFailure(err);
+                        return;
+                    }
+                }
+
+                string manifestJson = string.Empty;
+                int manifestLen = newInstance.GetCommandManifest(_scratchBuffer!, KwasmAbiConstants.EmergencyFuelBudget);
+                if (manifestLen > 0)
+                {
+                    manifestJson = Encoding.UTF8.GetString(_scratchBuffer!, 0, manifestLen);
+                }
+                else if (manifestLen < 0 && manifestLen != (int)KwasmStatus.MissingExport)
+                {
+                    LogBuffer.Add(LogLevel.Warn, "kfsw_get_command_manifest returned " + manifestLen + ".", CurrentMet);
+                }
+
+                IKwasmInstance? oldInstance = _instance;
+                IKwasmModule? oldModule = _module;
+                _instance = newInstance;
+                _module = newModule;
+                newInstance = null;
+                newModule = null;
+
+                DisposeInstance(ref oldInstance);
+                DisposeModule(ref oldModule);
+
+                programPath = fullPath;
+                programSha256 = sha256;
+                _commandManifestJson = manifestJson;
+                _lastLoadedFileWriteUtc = writeUtc;
+                if (!restored)
+                {
+                    _tickCount = 0;
+                    _statusLine = string.Empty;
+                }
+
+                _injector.Release(_boundVessel, false);
+                if (hadExistingInstance && priorState == VmState.Paused)
+                {
+                    State = VmState.Paused;
+                    _lastFaultKind = FaultKind.None;
+                    _lastError = string.Empty;
+                    exec.ClearFault(this);
+                }
+                else if (hadExistingInstance && priorState == VmState.Brownout)
+                {
+                    State = VmState.Brownout;
+                }
+                else
+                {
+                    State = VmState.Running;
+                    _lastFaultKind = FaultKind.None;
+                    _lastError = string.Empty;
+                    exec.ClearFault(this);
+                }
+
+                LogBuffer.Add(LogLevel.Info, "Loaded " + Path.GetFileName(fullPath) + " [" + sha256.Substring(0, 12) + "].", CurrentMet);
+            }
+            catch (Exception ex)
+            {
+                DisposeInstance(ref newInstance);
+                DisposeModule(ref newModule);
+                HandleLoadFailure("Load failed: " + ex.Message);
+            }
+        }
+
+        private void ExecuteHalt()
+        {
+            _injector.Release(_boundVessel, true);
+            if (State == VmState.Running || State == VmState.Brownout)
+            {
+                State = _instance != null ? VmState.Paused : VmState.Idle;
+            }
+
+            LogBuffer.Add(LogLevel.Info, "Program halted (PAUSED). Type RESUME or click RESUME to continue.", CurrentMet);
+        }
+
+        private void ExecuteResume()
+        {
+            if (_instance == null)
+            {
+                LogBuffer.Add(LogLevel.Warn, "No program loaded. Use LOAD <path>.", CurrentMet);
+                return;
+            }
+
+            if (!coreEnabled)
+            {
+                LogBuffer.Add(LogLevel.Warn, "Cannot resume while kFSW Core is disabled.", CurrentMet);
+                return;
+            }
+
+            if (State == VmState.Paused)
+            {
+                State = VmState.Running;
+                _resumedFromWarpPending = false;
+                LogBuffer.Add(LogLevel.Info, "Program resumed (RUNNING).", CurrentMet);
+            }
+            else if (State == VmState.Running)
+            {
+                LogBuffer.Add(LogLevel.Info, "Program is already RUNNING.", CurrentMet);
+            }
+            else if (State == VmState.Faulted)
+            {
+                LogBuffer.Add(LogLevel.Warn, "Cannot resume a FAULTED CPU. Use RELOAD or REBOOT.", CurrentMet);
+            }
+            else if (State == VmState.Brownout)
+            {
+                LogBuffer.Add(LogLevel.Warn, "Cannot resume during BROWNOUT (no ElectricCharge).", CurrentMet);
+            }
+            else
+            {
+                LogBuffer.Add(LogLevel.Warn, $"Cannot resume from state {State}.", CurrentMet);
+            }
+        }
+
+        private void ExecuteReboot()
+        {
+            _injector.Release(_boundVessel, true);
+            DisposeInstance(ref _instance);
+            DisposeModule(ref _module);
+
+            _commandManifestJson = string.Empty;
+            _statusLine = string.Empty;
+            _lastError = string.Empty;
+            _lastFaultKind = FaultKind.None;
+            _tickCount = 0;
+            _lastFuelUsed = 0UL;
+            _peakFuelUsed = 0UL;
+            _resumedFromWarpPending = false;
+            State = VmState.Idle;
+            KFSWExecutive.Instance?.ClearFault(this);
+
+            LogBuffer.Add(LogLevel.Info, "Rebooted.", CurrentMet);
+
+            if (coreEnabled && !string.IsNullOrEmpty(bootFile))
+            {
+                LoadProgram(bootFile, false);
+            }
+            else
+            {
+                programPath = string.Empty;
+                programSha256 = string.Empty;
+            }
+        }
+
+        private void ExecuteAbort(string reason, bool allowGuestCalls)
+        {
+            if (allowGuestCalls && _instance != null && State == VmState.Running)
+            {
+                try
+                {
+                    EnsureBuffers();
+                    int len = EncodeUtf8Truncated(reason, _commandInputBuffer!, KwasmAbiConstants.CommandInputMax);
+                    int result = _instance.OnAbort(_commandInputBuffer!, len, KwasmAbiConstants.EmergencyFuelBudget, out ulong fuelUsed);
+                    _lastFuelUsed = fuelUsed;
+                    if (fuelUsed > _peakFuelUsed)
+                    {
+                        _peakFuelUsed = fuelUsed;
+                    }
+
+                    if (result == KwasmAbiConstants.AbortHandled)
+                    {
+                        LogBuffer.Add(LogLevel.Warn, string.IsNullOrEmpty(reason) ? "Abort handled by guest." : "Abort handled by guest: " + reason, CurrentMet);
+                        return;
+                    }
+
+                    if (result < 0 && result != (int)KwasmStatus.MissingExport)
+                    {
+                        HandleVmFault((KwasmStatus)result, _instance.LastError);
+                    }
+                    else
+                    {
+                        LogBuffer.Add(LogLevel.Warn, "Guest did not handle abort; triggering stock Abort.", CurrentMet);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    TransitionToFault(FaultKind.RuntimeError, "Abort handler exception: " + ex.Message);
+                }
+            }
+
+            _injector.Release(_boundVessel, true);
+            if (_boundVessel != null)
+            {
+                _injector.TriggerStockAbort(_boundVessel);
+                List<ModuleKFSWCore> siblingCores = _boundVessel.FindPartModulesImplementing<ModuleKFSWCore>();
+                if (siblingCores != null)
+                {
+                    for (int i = 0; i < siblingCores.Count; i++)
+                    {
+                        ModuleKFSWCore other = siblingCores[i];
+                        if (other != null && other != this)
+                        {
+                            other.OnSiblingStockAbort(_boundVessel);
+                        }
+                    }
+                }
+            }
+
+            LogBuffer.Add(LogLevel.Error, string.IsNullOrEmpty(reason) ? "STOCK ABORT triggered." : "STOCK ABORT triggered: " + reason, CurrentMet);
+        }
+
+        private void ExecuteGuestCommand(string commandLine)
+        {
+            if (_instance == null)
+            {
+                LogBuffer.Add(LogLevel.Warn, "No program loaded; command ignored: " + commandLine, CurrentMet);
+                return;
+            }
+
+            if (State == VmState.Paused)
+            {
+                LogBuffer.Add(LogLevel.Warn, "Program is halted (PAUSED). Run RESUME before sending guest commands.", CurrentMet);
+                return;
+            }
+
+            if (State == VmState.Faulted || State == VmState.Brownout)
+            {
+                LogBuffer.Add(LogLevel.Warn, "CPU is " + State + "; command ignored.", CurrentMet);
+                return;
+            }
+
+            try
+            {
+                EnsureBuffers();
+                int byteCount = Encoding.UTF8.GetByteCount(commandLine);
+                if (byteCount > KwasmAbiConstants.CommandInputMax)
+                {
+                    LogBuffer.Add(LogLevel.Warn, "Command exceeds max length (" + KwasmAbiConstants.CommandInputMax + " B).", CurrentMet);
+                    return;
+                }
+
+                int written = Encoding.UTF8.GetBytes(commandLine, 0, commandLine.Length, _commandInputBuffer!, 0);
+                int responseLen = _instance.OnCommand(
+                    _commandInputBuffer!,
+                    written,
+                    _scratchBuffer!,
+                    KwasmAbiConstants.EmergencyFuelBudget,
+                    out ulong fuelUsed);
+
+                _lastFuelUsed = fuelUsed;
+                if (fuelUsed > _peakFuelUsed)
+                {
+                    _peakFuelUsed = fuelUsed;
+                }
+
+                if (responseLen > 0)
+                {
+                    string response = Encoding.UTF8.GetString(_scratchBuffer!, 0, responseLen);
+                    LogBuffer.Add(LogLevel.Info, response, CurrentMet);
+                }
+                else if (responseLen == (int)KwasmStatus.MissingExport)
+                {
+                    LogBuffer.Add(LogLevel.Warn, "Loaded program does not export kfsw_on_command.", CurrentMet);
+                }
+                else if (responseLen < 0)
+                {
+                    HandleVmFault((KwasmStatus)responseLen, _instance.LastError);
+                }
+            }
+            catch (Exception ex)
+            {
+                TransitionToFault(FaultKind.RuntimeError, "Command exception: " + ex.Message);
+            }
+        }
+
+        private void HandleVmFault(KwasmStatus status, string nativeError)
+        {
+            FaultKind kind;
+            switch (status)
+            {
+                case KwasmStatus.OutOfFuel:
+                    kind = FaultKind.OutOfFuel;
+                    break;
+                case KwasmStatus.Trap:
+                    kind = FaultKind.Trap;
+                    break;
+                default:
+                    kind = FaultKind.RuntimeError;
+                    break;
+            }
+
+            string msg;
+            if (status == KwasmStatus.OutOfFuel)
+            {
+                msg = string.IsNullOrEmpty(nativeError)
+                    ? "CPU cycle limit exceeded"
+                    : "CPU cycle limit exceeded: " + nativeError;
+            }
+            else
+            {
+                msg = string.IsNullOrEmpty(nativeError)
+                    ? status.ToString()
+                    : status.ToString() + ": " + nativeError;
+            }
+
+            TransitionToFault(kind, msg);
+        }
+
+        private void TransitionToFault(FaultKind kind, string message)
+        {
+            State = VmState.Faulted;
+            _lastFaultKind = kind;
+            _lastError = message ?? string.Empty;
+            _injector.Release(_boundVessel, true);
+            LogBuffer.Add(LogLevel.Error, _lastError, CurrentMet);
+            KFSWExecutive.Instance?.NotifyFault(this, kind, _lastError);
+        }
+
+        private void EnqueueAction(PendingAction action)
+        {
+            lock (_queueLock)
+            {
+                if (_actionQueue.Count >= MaxQueuedActions && action.Kind != PendingActionKind.Abort)
+                {
+                    LinkedListNode<PendingAction>? node = _actionQueue.First;
+                    while (node != null)
+                    {
+                        if (node.Value.Kind != PendingActionKind.Abort)
+                        {
+                            _actionQueue.Remove(node);
+                            break;
+                        }
+
+                        node = node.Next;
+                    }
+                }
+
+                _actionQueue.AddLast(action);
+            }
+        }
+
+        private void SubscribeGameEvents()
+        {
+            if (_gameEventsSubscribed)
+            {
+                return;
+            }
+
+            GameEvents.onPartCouple.Add(OnPartCouple);
+            GameEvents.onVesselWasModified.Add(OnVesselWasModified);
+            GameEvents.onVesselCreate.Add(OnVesselCreate);
+            GameEvents.onGameSceneLoadRequested.Add(OnGameSceneLoadRequested);
+            _gameEventsSubscribed = true;
+        }
+
+        private void TryRegisterExecutive()
+        {
+            if (_registeredWithExecutive || _cleanedUp)
+            {
+                return;
+            }
+
+            KFSWExecutive? exec = KFSWExecutive.Instance;
+            if (exec != null)
+            {
+                exec.RegisterCore(this);
+                _registeredWithExecutive = true;
+            }
+        }
+
+        private void BindVessel(Vessel? target)
+        {
+            if (_boundVessel == target)
+            {
+                if (target != null)
+                {
+                    _sampler.RefreshCaches(target);
+                }
+
+                return;
+            }
+
+            if (_boundVessel != null)
+            {
+                _boundVessel.OnFlyByWire -= OnFlyByWire;
+                _injector.Release(_boundVessel, false);
+            }
+
+            _boundVessel = target;
+            if (_boundVessel != null)
+            {
+                _boundVessel.OnFlyByWire += OnFlyByWire;
+                _wasPacked = _boundVessel.packed;
+                _sampler.RefreshCaches(_boundVessel);
+            }
+        }
+
+        private void OnPartCouple(GameEvents.FromToAction<Part, Part> data)
+        {
+            if (_cleanedUp || vessel == null)
+            {
+                return;
+            }
+
+            Vessel? affected = data.to != null ? data.to.vessel : vessel;
+            HandleVesselTopologyChanged(affected);
+        }
+
+        private void OnVesselWasModified(Vessel v)
+        {
+            if (_cleanedUp || vessel == null)
+            {
+                return;
+            }
+
+            HandleVesselTopologyChanged(v);
+        }
+
+        private void OnVesselCreate(Vessel v)
+        {
+            if (_cleanedUp || vessel == null)
+            {
+                return;
+            }
+
+            HandleVesselTopologyChanged(v);
+        }
+
+        private void HandleVesselTopologyChanged(Vessel? affectedVessel)
+        {
+            if (vessel == null)
+            {
+                return;
+            }
+
+            if (vessel != _boundVessel)
+            {
+                Vessel? oldVessel = _boundVessel;
+                BindVessel(vessel);
+                KFSWExecutive.Instance?.OnCoreVesselChanged(this, oldVessel, vessel);
+            }
+            else if (affectedVessel == vessel)
+            {
+                _sampler.RefreshCaches(vessel);
+                KFSWExecutive.Instance?.RecomputeControlAuthority(vessel);
+            }
+        }
+
+        private void OnGameSceneLoadRequested(GameScenes scene)
+        {
+            Cleanup();
+        }
+
+        private void OnDestroy()
+        {
+            Cleanup();
+        }
+
+        private void Cleanup()
+        {
+            if (_cleanedUp)
+            {
+                return;
+            }
+
+            _cleanedUp = true;
+
+            if (_gameEventsSubscribed)
+            {
+                GameEvents.onPartCouple.Remove(OnPartCouple);
+                GameEvents.onVesselWasModified.Remove(OnVesselWasModified);
+                GameEvents.onVesselCreate.Remove(OnVesselCreate);
+                GameEvents.onGameSceneLoadRequested.Remove(OnGameSceneLoadRequested);
+                _gameEventsSubscribed = false;
+            }
+
+            if (_boundVessel != null)
+            {
+                _boundVessel.OnFlyByWire -= OnFlyByWire;
+            }
+
+            _injector.Release(_boundVessel, false);
+            _boundVessel = null;
+
+            if (_registeredWithExecutive)
+            {
+                KFSWExecutive.Instance?.UnregisterCore(this);
+                _registeredWithExecutive = false;
+            }
+
+            DisposeInstance(ref _instance);
+            DisposeModule(ref _module);
+            _commandManifestJson = string.Empty;
+        }
+
+        private void EnsureBuffers()
+        {
+            _commandInputBuffer ??= new byte[KwasmAbiConstants.CommandInputMax];
+            _scratchBuffer ??= new byte[KwasmAbiConstants.ScratchSize];
+        }
+
+        private void BuildBootFileOptions(List<string> options, List<string> displays)
+        {
+            options.Clear();
+            displays.Clear();
+            options.Add(string.Empty);
+            displays.Add("<None>");
+
+            var files = ArchiveSettings.ListWasmFiles();
+            if (files != null)
+            {
+                foreach (string file in files)
+                {
+                    if (!string.IsNullOrEmpty(file) && !options.Contains(file))
+                    {
+                        options.Add(file);
+                        displays.Add(file);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(bootFile) && !options.Contains(bootFile))
+            {
+                options.Add(bootFile);
+                displays.Add(bootFile + " (missing)");
+            }
+        }
+
+        private void ApplyBootFileChooserOptions()
+        {
+            BaseField? field = Fields != null ? Fields[nameof(bootFile)] : null;
+            if (field?.uiControlEditor is UI_ChooseOption chooser)
+            {
+                BuildBootFileOptions(_bootOptionsScratch, _bootDisplaysScratch);
+                chooser.options = _bootOptionsScratch.ToArray();
+                chooser.display = _bootDisplaysScratch.ToArray();
+            }
+        }
+
+        private static ulong ParseFuelBudget(string? raw)
+        {
+            if (!string.IsNullOrEmpty(raw) &&
+                ulong.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong parsed) &&
+                parsed > 0UL)
+            {
+                return parsed;
+            }
+
+            return KwasmAbiConstants.DefaultFuelBudget;
+        }
+
+        private static string ComputeSha256Hex(byte[] data)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(data);
+                char[] chars = new char[hash.Length * 2];
+                for (int i = 0; i < hash.Length; i++)
+                {
+                    byte b = hash[i];
+                    chars[i * 2] = HexAlphabet[b >> 4];
+                    chars[(i * 2) + 1] = HexAlphabet[b & 0x0F];
+                }
+
+                return new string(chars);
+            }
+        }
+
+        private static int EncodeUtf8Truncated(string? text, byte[] dst, int maxBytes)
+        {
+            if (string.IsNullOrEmpty(text) || maxBytes <= 0)
+            {
+                return 0;
+            }
+
+            string value = text!;
+            char[] chars = value.ToCharArray();
+            int charCount = chars.Length;
+            while (charCount > 0)
+            {
+                int count = Encoding.UTF8.GetByteCount(chars, 0, charCount);
+                if (count <= maxBytes)
+                {
+                    return Encoding.UTF8.GetBytes(chars, 0, charCount, dst, 0);
+                }
+
+                charCount--;
+                if (charCount > 0 && char.IsHighSurrogate(chars[charCount - 1]))
+                {
+                    charCount--;
+                }
+            }
+
+            return 0;
+        }
+
+        private static void DisposeInstance(ref IKwasmInstance? instance)
+        {
+            if (instance != null)
+            {
+                IKwasmInstance toDispose = instance;
+                instance = null;
+                toDispose.Dispose();
+            }
+        }
+
+        private static void DisposeModule(ref IKwasmModule? module)
+        {
+            if (module != null)
+            {
+                IKwasmModule toDispose = module;
+                module = null;
+                toDispose.Dispose();
+            }
+        }
+    }
+}
