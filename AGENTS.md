@@ -12,17 +12,18 @@ Before starting work, read [docs/MASTER.md](docs/MASTER.md) for current mileston
 - [docs/ROADMAP.md](docs/ROADMAP.md)
 - [docs/GAUNTLET_LOG.md](docs/GAUNTLET_LOG.md)
 
-## 2. Keep `docs/MASTER.md` Up to Date (Mandatory)
-Whenever a milestone is completed, a design decision changes, a notable bug/KSP quirk is discovered, or a release/commit lands, **update `docs/MASTER.md`** (Milestone Tracker, Changelog, and Important Notes) before committing so any machine or fresh chat always sees accurate, up-to-date project state.
+## 2. Keep `docs/MASTER.md` & `website/` Up to Date (Mandatory)
+- **`docs/MASTER.md`:** Whenever a milestone is completed, a design decision changes, a notable bug/KSP quirk is discovered, or a release/commit lands, **update `docs/MASTER.md`** (Milestone Tracker, Changelog, and Important Notes) before committing so any machine or fresh chat always sees accurate project state.
+- **Public Documentation (`website/`):** Whenever user-facing features, parts, terminal commands, settings, or `kRust` APIs are added or changed, **update the corresponding pages in `website/src/`** (and `website/SCREENSHOT_CHECKLIST.md` if new screenshots are needed) so the GitHub Pages site (`https://dmuraco3.github.io/kFSW/`) stays in sync with the codebase.
 
 ---
 
 ## 3. Delegation & Multi-Agent Operating Model
 Follow the **CEO → Manager → Workers** hierarchy to keep the main chat context clean and conserve Pro quota:
 1. **Main Chat (CEO):** Coordinates with the user, delegates milestone implementation, debugging, log inspection, and doc-sync tasks to a Manager subagent. Do **not** do heavy code analysis, log debugging, or bulk edits directly in the main chat.
-2. **Milestone Manager (`Model: "pro"`):** Plans, integrates, and coordinates—does **not** do bulk file editing, building, or test labor itself.
+2. **Milestone Manager (`Model: "pro"` for big milestones; `Model: "flash"` for small tweaks/docs):** Plans, integrates, and coordinates—does **not** do bulk file editing, building, or test labor itself.
 3. **Implementation & Fix Workers (`Model: "flash"`):** Fan out parallel `flash` workers aggressively across independent subsystems/files.
-4. **Gauntlet Loop:** After workers build and pass all tests, run a fresh **Adversarial Code Reviewer (`Model: "pro"`)** to audit the changes, then dispatch `flash` fix workers for every Critical/Major finding and re-verify until **0 warnings, 0 errors, 100% tests green**.
+4. **Gauntlet Loop:** For major milestones, after workers build and pass all tests, run **1× fresh Adversarial Code Reviewer (`Model: "pro"`)** to audit the changes, then dispatch `flash` fix workers for every Critical/Major finding and re-verify until **0 warnings, 0 errors, 100% tests green** (skip a Round 2 `pro` re-audit unless Round 1 surfaced Critical issues).
 5. **Never auto-commit/push inside subagents:** Subagents leave verified changes in the working tree; the main chat commits and pushes only after user sign-off.
 
 ---
