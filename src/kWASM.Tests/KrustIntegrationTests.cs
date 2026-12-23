@@ -1859,5 +1859,751 @@ namespace kWASM.Tests
             Assert.Contains("phase=Complete", SendCommand(instance, "mun_status"));
             Assert.Equal(0, dispatcher.Handles.Count);
         }
+
+        private sealed class M6FsIpcDispatcher : IKwasmHostDispatcher
+        {
+            private const uint FsVolFlash = 0u;
+            private const uint FsVolArchive = 1u;
+            private const int MaxPathBytes = 1024;
+
+            private static readonly UTF8Encoding Utf8Strict = new UTF8Encoding(
+                encoderShouldEmitUTF8Identifier: false,
+                throwOnInvalidBytes: true);
+
+            private readonly byte[] _pathScratch = new byte[MaxPathBytes];
+            private readonly byte[] _tagScratch = new byte[IpcRouter.MaxTagBytes];
+            private readonly byte[] _ipcSenderScratch = new byte[IpcRouter.MaxTagBytes];
+            private readonly byte[] _ipcDataScratch = new byte[IpcRouter.DefaultMaxPayloadBytes];
+            private readonly byte[] _u32Scratch = new byte[4];
+
+            public FlashVolume Flash { get; }
+            public FlashVolume? Archive { get; }
+            public IpcRouter Router { get; }
+            public ulong CoreId { get; }
+            public Guid VesselId { get; set; }
+            public Func<Guid, Guid, bool>? CanReachVessel { get; set; }
+            public RecordingDispatcher BaseLog { get; } = new RecordingDispatcher();
+
+            public M6FsIpcDispatcher(
+                FlashVolume flash,
+                IpcRouter router,
+                ulong coreId,
+                Guid vesselId,
+                Func<Guid, Guid, bool>? canReachVessel = null,
+                FlashVolume? archive = null)
+            {
+                Flash = flash ?? throw new ArgumentNullException(nameof(flash));
+                Router = router ?? throw new ArgumentNullException(nameof(router));
+                CoreId = coreId;
+                VesselId = vesselId;
+                CanReachVessel = canReachVessel;
+                Archive = archive;
+            }
+
+            public long Dispatch(KwasmImportId importId, IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                if (memory == null)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                switch (importId)
+                {
+                    case KwasmImportId.HostLog:
+                    case KwasmImportId.HostSetStatus:
+                    case KwasmImportId.HostHudText:
+                        return BaseLog.Dispatch(importId, memory, ref args);
+
+                    case KwasmImportId.HostFsRead:
+                        return HandleFsRead(memory, ref args);
+
+                    case KwasmImportId.HostFsWrite:
+                        return HandleFsWrite(memory, ref args);
+
+                    case KwasmImportId.HostFsDelete:
+                        return HandleFsDelete(memory, ref args);
+
+                    case KwasmImportId.HostFsList:
+                        return HandleFsList(memory, ref args);
+
+                    case KwasmImportId.HostIpcSend:
+                        return HandleIpcSend(memory, ref args);
+
+                    case KwasmImportId.HostIpcRecv:
+                        return HandleIpcRecv(memory, ref args);
+
+                    default:
+                        return (long)AbiError.Unsupported;
+                }
+            }
+
+            private long HandleFsRead(IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                if (args.Count < 5)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                uint vol = args.GetU32(0);
+                uint pathPtr = args.GetU32(1);
+                uint pathLen = args.GetU32(2);
+                uint outPtr = args.GetU32(3);
+                uint outCap = args.GetU32(4);
+
+                if ((outCap > 0u && outPtr == 0u) || (ulong)outPtr + outCap > uint.MaxValue)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                AbiError volErr = ResolveVolume(vol, out FlashVolume? volume);
+                if (volErr != AbiError.Ok || volume == null)
+                {
+                    return (long)volErr;
+                }
+
+                AbiError pathErr = ReadUtf8(memory, pathPtr, pathLen, _pathScratch, allowEmpty: false, out string rawPath);
+                if (pathErr != AbiError.Ok)
+                {
+                    return (long)pathErr;
+                }
+
+                AbiError readErr = volume.Read(rawPath, out byte[] data);
+                if (readErr != AbiError.Ok)
+                {
+                    return (long)readErr;
+                }
+
+                if ((uint)data.Length > outCap)
+                {
+                    return (long)AbiError.BufferTooSmall;
+                }
+
+                if (data.Length > 0)
+                {
+                    AbiError writeErr = memory.Write(outPtr, data, 0, data.Length);
+                    if (writeErr != AbiError.Ok)
+                    {
+                        return (long)writeErr;
+                    }
+                }
+
+                return data.Length;
+            }
+
+            private long HandleFsWrite(IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                if (args.Count < 5)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                uint vol = args.GetU32(0);
+                uint pathPtr = args.GetU32(1);
+                uint pathLen = args.GetU32(2);
+                uint dataPtr = args.GetU32(3);
+                uint dataLen = args.GetU32(4);
+
+                if ((dataLen > 0u && dataPtr == 0u) || (ulong)dataPtr + dataLen > uint.MaxValue)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                AbiError volErr = ResolveVolume(vol, out FlashVolume? volume);
+                if (volErr != AbiError.Ok || volume == null)
+                {
+                    return (long)volErr;
+                }
+
+                AbiError pathErr = ReadUtf8(memory, pathPtr, pathLen, _pathScratch, allowEmpty: false, out string rawPath);
+                if (pathErr != AbiError.Ok)
+                {
+                    return (long)pathErr;
+                }
+
+                if (!FlashVolume.TryNormalizePath(rawPath, out _))
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                if (dataLen > (uint)volume.QuotaBytes)
+                {
+                    return (long)AbiError.StorageFull;
+                }
+
+                byte[] payload;
+                if (dataLen == 0u)
+                {
+                    payload = Array.Empty<byte>();
+                }
+                else
+                {
+                    payload = new byte[dataLen];
+                    AbiError readErr = memory.Read(dataPtr, payload, 0, (int)dataLen);
+                    if (readErr != AbiError.Ok)
+                    {
+                        return (long)readErr;
+                    }
+                }
+
+                return (long)volume.Write(rawPath, payload);
+            }
+
+            private long HandleFsDelete(IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                if (args.Count < 3)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                uint vol = args.GetU32(0);
+                uint pathPtr = args.GetU32(1);
+                uint pathLen = args.GetU32(2);
+
+                AbiError volErr = ResolveVolume(vol, out FlashVolume? volume);
+                if (volErr != AbiError.Ok || volume == null)
+                {
+                    return (long)volErr;
+                }
+
+                AbiError pathErr = ReadUtf8(memory, pathPtr, pathLen, _pathScratch, allowEmpty: false, out string rawPath);
+                if (pathErr != AbiError.Ok)
+                {
+                    return (long)pathErr;
+                }
+
+                return (long)volume.Delete(rawPath);
+            }
+
+            private long HandleFsList(IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                if (args.Count < 3)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                uint vol = args.GetU32(0);
+                uint outJsonPtr = args.GetU32(1);
+                uint outCap = args.GetU32(2);
+
+                if ((outCap > 0u && outJsonPtr == 0u) || (ulong)outJsonPtr + outCap > uint.MaxValue)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                AbiError volErr = ResolveVolume(vol, out FlashVolume? volume);
+                if (volErr != AbiError.Ok || volume == null)
+                {
+                    return (long)volErr;
+                }
+
+                byte[] jsonBytes = Encoding.UTF8.GetBytes(volume.ListJson());
+                if ((uint)jsonBytes.Length > outCap)
+                {
+                    return (long)AbiError.BufferTooSmall;
+                }
+
+                if (jsonBytes.Length > 0)
+                {
+                    AbiError writeErr = memory.Write(outJsonPtr, jsonBytes, 0, jsonBytes.Length);
+                    if (writeErr != AbiError.Ok)
+                    {
+                        return (long)writeErr;
+                    }
+                }
+
+                return jsonBytes.Length;
+            }
+
+            private long HandleIpcSend(IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                if (args.Count < 5)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                uint targetTagPtr = args.GetU32(0);
+                uint targetTagLen = args.GetU32(1);
+                uint channel = args.GetU32(2);
+                uint dataPtr = args.GetU32(3);
+                uint dataLen = args.GetU32(4);
+
+                if ((dataLen > 0u && dataPtr == 0u) || (ulong)dataPtr + dataLen > uint.MaxValue)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                AbiError tagErr = ReadUtf8(memory, targetTagPtr, targetTagLen, _tagScratch, allowEmpty: true, out string targetTag);
+                if (tagErr != AbiError.Ok)
+                {
+                    return (long)tagErr;
+                }
+
+                if (dataLen > (uint)IpcRouter.DefaultMaxPayloadBytes)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                byte[] payload;
+                if (dataLen == 0u)
+                {
+                    payload = Array.Empty<byte>();
+                }
+                else
+                {
+                    payload = new byte[dataLen];
+                    AbiError readErr = memory.Read(dataPtr, payload, 0, (int)dataLen);
+                    if (readErr != AbiError.Ok)
+                    {
+                        return (long)readErr;
+                    }
+                }
+
+                return (long)Router.Send(CoreId, targetTag, channel, payload, CanReachVessel);
+            }
+
+            private long HandleIpcRecv(IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                if (args.Count < 6)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                uint outSenderPtr = args.GetU32(0);
+                uint outSenderCap = args.GetU32(1);
+                uint outSenderLenPtr = args.GetU32(2);
+                uint outChannelPtr = args.GetU32(3);
+                uint outDataPtr = args.GetU32(4);
+                uint outDataCap = args.GetU32(5);
+
+                if (outSenderLenPtr == 0u || outChannelPtr == 0u)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                if ((outSenderCap > 0u && outSenderPtr == 0u) || (outDataCap > 0u && outDataPtr == 0u))
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                if ((ulong)outSenderPtr + outSenderCap > uint.MaxValue ||
+                    (ulong)outSenderLenPtr + 4UL > uint.MaxValue ||
+                    (ulong)outChannelPtr + 4UL > uint.MaxValue ||
+                    (ulong)outDataPtr + outDataCap > uint.MaxValue)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                if (memory.Read(outSenderLenPtr, _u32Scratch, 0, 4) != AbiError.Ok ||
+                    memory.Read(outChannelPtr, _u32Scratch, 0, 4) != AbiError.Ok)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                if (outSenderCap > 0u && memory.Read(outSenderPtr, _u32Scratch, 0, 1) != AbiError.Ok)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                if (outDataCap > 0u && memory.Read(outDataPtr, _u32Scratch, 0, 1) != AbiError.Ok)
+                {
+                    return (long)AbiError.InvalidArg;
+                }
+
+                int effectiveSenderCap = (int)Math.Min(outSenderCap, (uint)IpcRouter.MaxTagBytes);
+                int effectiveDataCap = (int)Math.Min(outDataCap, (uint)IpcRouter.DefaultMaxPayloadBytes);
+
+                int rc = Router.ReceiveInto(
+                    CoreId,
+                    _ipcSenderScratch,
+                    0,
+                    effectiveSenderCap,
+                    out int senderLen,
+                    out uint channel,
+                    _ipcDataScratch,
+                    0,
+                    effectiveDataCap);
+
+                if (rc < 0)
+                {
+                    return rc;
+                }
+
+                if (senderLen > 0)
+                {
+                    AbiError errSender = memory.Write(outSenderPtr, _ipcSenderScratch, 0, senderLen);
+                    if (errSender != AbiError.Ok)
+                    {
+                        return (long)errSender;
+                    }
+                }
+
+                if (rc > 0)
+                {
+                    AbiError errData = memory.Write(outDataPtr, _ipcDataScratch, 0, rc);
+                    if (errData != AbiError.Ok)
+                    {
+                        return (long)errData;
+                    }
+                }
+
+                AbiError errSenderLen = WriteU32(memory, outSenderLenPtr, unchecked((uint)senderLen));
+                if (errSenderLen != AbiError.Ok)
+                {
+                    return (long)errSenderLen;
+                }
+
+                AbiError errChannel = WriteU32(memory, outChannelPtr, channel);
+                if (errChannel != AbiError.Ok)
+                {
+                    return (long)errChannel;
+                }
+
+                return rc;
+            }
+
+            private AbiError ResolveVolume(uint vol, out FlashVolume? volume)
+            {
+                if (vol == FsVolFlash)
+                {
+                    volume = Flash;
+                    return AbiError.Ok;
+                }
+
+                if (vol == FsVolArchive)
+                {
+                    volume = Archive;
+                    return Archive != null ? AbiError.Ok : AbiError.Unsupported;
+                }
+
+                volume = null;
+                return AbiError.InvalidArg;
+            }
+
+            private static AbiError ReadUtf8(
+                IKwasmCallerMemory memory,
+                uint ptr,
+                uint len,
+                byte[] scratch,
+                bool allowEmpty,
+                out string result)
+            {
+                if (len == 0u)
+                {
+                    result = string.Empty;
+                    return allowEmpty ? AbiError.Ok : AbiError.InvalidArg;
+                }
+
+                if (ptr == 0u || len > (uint)scratch.Length || (ulong)ptr + len > uint.MaxValue)
+                {
+                    result = string.Empty;
+                    return AbiError.InvalidArg;
+                }
+
+                AbiError readErr = memory.Read(ptr, scratch, 0, (int)len);
+                if (readErr != AbiError.Ok)
+                {
+                    result = string.Empty;
+                    return readErr;
+                }
+
+                try
+                {
+                    result = Utf8Strict.GetString(scratch, 0, (int)len);
+                    return AbiError.Ok;
+                }
+                catch (DecoderFallbackException)
+                {
+                    result = string.Empty;
+                    return AbiError.InvalidArg;
+                }
+            }
+
+            private AbiError WriteU32(IKwasmCallerMemory memory, uint guestPtr, uint value)
+            {
+                _u32Scratch[0] = (byte)value;
+                _u32Scratch[1] = (byte)(value >> 8);
+                _u32Scratch[2] = (byte)(value >> 16);
+                _u32Scratch[3] = (byte)(value >> 24);
+                return memory.Write(guestPtr, _u32Scratch, 0, 4);
+            }
+        }
+
+        private static TelemetryFrame MakeM6FlightTelemetry(double ut, double altitudeAsl, uint tickCount)
+        {
+            TelemetryFrame tlm = MakeTelemetry(altitudeAsl, Situation.Flying, tickCount);
+            tlm.Ut = ut;
+            tlm.Met = ut;
+            tlm.PosEci = new Vec3d(600_000.0 + altitudeAsl, 0.0, 0.0);
+            tlm.VelEci = new Vec3d(0.0, 575.0, 0.0);
+            tlm.VelSrf = new Vec3d(0.0, 400.0, 0.0);
+            tlm.MaxThrust = 100_000.0;
+            tlm.CurrentThrust = 90_000.0;
+            return tlm;
+        }
+
+        [Fact]
+        public void M6DualCpu_AutoStagerIpcHandoffFlashPersistenceAndSaveRestore()
+        {
+            byte[] upperWasm = TestFixtures.LoadWasm("upper_m6.wasm");
+            byte[] boosterWasm = TestFixtures.LoadWasm("booster_m6.wasm");
+            Assert.True(upperWasm.Length < 512 * 1024, $"upper_m6.wasm exceeded 512 KiB: {upperWasm.Length} B");
+            Assert.True(boosterWasm.Length < 512 * 1024, $"booster_m6.wasm exceeded 512 KiB: {boosterWasm.Length} B");
+
+            using var engine = TestFixtures.CreateEngine();
+            using var upperModule = engine.CompileModule(upperWasm);
+            using var boosterModule = engine.CompileModule(boosterWasm);
+
+            Guid upperVesselId = Guid.NewGuid();
+            Guid boosterVesselId = Guid.NewGuid();
+            var router = new IpcRouter();
+            router.RegisterCore(101UL, upperVesselId, "upper", enabled: true);
+            router.RegisterCore(202UL, upperVesselId, "booster", enabled: true);
+
+            var upperFlash = new FlashVolume();
+            var boosterFlash = new FlashVolume();
+            var upperDispatcher = new M6FsIpcDispatcher(upperFlash, router, 101UL, upperVesselId, (_, _) => true);
+            var boosterDispatcher = new M6FsIpcDispatcher(boosterFlash, router, 202UL, upperVesselId, (_, _) => true);
+
+            using var upper = engine.Instantiate(upperModule, upperDispatcher);
+            using var booster = engine.Instantiate(boosterModule, boosterDispatcher);
+
+            Assert.Equal(KwasmStatus.Ok, upper.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(KwasmStatus.Ok, booster.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            Assert.Equal(AbiError.Ok, upperFlash.Read("upper_log.txt", out byte[] upperBootBytes));
+            Assert.Equal("UPPER_BOOT\n", Encoding.UTF8.GetString(upperBootBytes));
+            Assert.Equal(AbiError.Ok, boosterFlash.Read("booster_log.txt", out byte[] boosterBootBytes));
+            Assert.Equal("BOOSTER_BOOT\n", Encoding.UTF8.GetString(boosterBootBytes));
+
+            using (JsonDocument statusDoc = JsonDocument.Parse(SendCommand(upper, "upper_status")))
+            {
+                Assert.Equal("Ascent", statusDoc.RootElement.GetProperty("phase").GetString());
+                Assert.Equal(2, statusDoc.RootElement.GetProperty("active_tasks").GetInt32());
+                Assert.True(statusDoc.RootElement.GetProperty("flash_logged").GetBoolean());
+            }
+
+            // Nominal flight tick above 500 m, then 0.3 s flameout flicker + 0.1 s clear resets wait_for_duration.
+            uint upperTick = 0u;
+            TelemetryFrame tlm = MakeM6FlightTelemetry(10.0, 12_000.0, upperTick++);
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, upper.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) == 0);
+
+            tlm = MakeM6FlightTelemetry(10.2, 12_200.0, upperTick++);
+            tlm.Flags = (uint)TelemetryFlags.FlameoutDetected;
+            tlm.CurrentThrust = 0.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, upper.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) == 0);
+
+            tlm = MakeM6FlightTelemetry(10.5, 12_500.0, upperTick++);
+            tlm.Flags = (uint)TelemetryFlags.FlameoutDetected;
+            tlm.CurrentThrust = 0.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, upper.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) == 0);
+
+            tlm = MakeM6FlightTelemetry(10.6, 12_600.0, upperTick++);
+            tlm.Flags = 0u;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, upper.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) == 0);
+
+            using (JsonDocument preSaveDoc = JsonDocument.Parse(SendCommand(upper, "upper_status")))
+            {
+                Assert.False(preSaveDoc.RootElement.GetProperty("staged").GetBoolean());
+                Assert.Equal("Ascent", preSaveDoc.RootElement.GetProperty("phase").GetString());
+                Assert.Equal(2, preSaveDoc.RootElement.GetProperty("active_tasks").GetInt32());
+            }
+
+            // Save & restore upper_m6 state + round-trip FlashVolume Base64 into a fresh instance.
+            byte[] stateBuf = new byte[KwasmAbiConstants.ScratchSize];
+            int savedLen = upper.SaveState(stateBuf, out uint schemaVer, KwasmAbiConstants.EmergencyFuelBudget);
+            Assert.True(savedLen > 0, $"SaveState failed with {savedLen}: {upper.LastError}");
+            Assert.True(StatePersistence.EncodeStateBase64(stateBuf, savedLen, out string stateB64));
+            Assert.True(StatePersistence.TryDecodeStateBase64(stateB64, out byte[] decodedState, out string decodeErr), decodeErr);
+
+            var upperFlash2 = new FlashVolume();
+            foreach (KeyValuePair<string, string> entry in upperFlash.ExportBase64())
+            {
+                Assert.True(upperFlash2.TryImportBase64(entry.Key, entry.Value, out AbiError importErr), $"Flash import failed: {importErr}");
+            }
+
+            Assert.Equal(AbiError.Ok, upperFlash2.Read("upper_log.txt", out byte[] restoredFlashBytes));
+            Assert.Equal("UPPER_BOOT\n", Encoding.UTF8.GetString(restoredFlashBytes));
+
+            var upper2Dispatcher = new M6FsIpcDispatcher(upperFlash2, router, 101UL, upperVesselId, (_, _) => true);
+            using var upper2 = engine.Instantiate(upperModule, upper2Dispatcher);
+            Assert.Equal(
+                KwasmStatus.Ok,
+                upper2.LoadState(decodedState, decodedState.Length, schemaVer, KwasmAbiConstants.EmergencyFuelBudget));
+
+            using (JsonDocument restoredDoc = JsonDocument.Parse(SendCommand(upper2, "upper_status")))
+            {
+                Assert.Equal("Ascent", restoredDoc.RootElement.GetProperty("phase").GetString());
+                Assert.False(restoredDoc.RootElement.GetProperty("staged").GetBoolean());
+                Assert.Equal(2, restoredDoc.RootElement.GetProperty("active_tasks").GetInt32());
+            }
+
+            // Simulate staging split onto separate booster vessel with CommNet reachability enabled.
+            boosterDispatcher.VesselId = boosterVesselId;
+            router.UpdateCore(202UL, boosterVesselId, "booster", enabled: true);
+
+            // Hold FLAMEOUT_DETECTED continuously for >= 0.5 s on restored upper2 -> stage + IPC + Flash!
+            tlm = MakeM6FlightTelemetry(11.0, 13_000.0, upperTick++);
+            tlm.Flags = (uint)TelemetryFlags.FlameoutDetected;
+            tlm.CurrentThrust = 0.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, upper2.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) == 0);
+
+            tlm = MakeM6FlightTelemetry(11.3, 13_300.0, upperTick++);
+            tlm.Flags = (uint)TelemetryFlags.FlameoutDetected;
+            tlm.CurrentThrust = 0.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, upper2.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) == 0);
+
+            tlm = MakeM6FlightTelemetry(11.55, 13_550.0, upperTick++);
+            tlm.Flags = (uint)TelemetryFlags.FlameoutDetected;
+            tlm.CurrentThrust = 0.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, upper2.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) != 0);
+
+            using (JsonDocument stagedDoc = JsonDocument.Parse(SendCommand(upper2, "upper_status")))
+            {
+                Assert.Equal("Staged", stagedDoc.RootElement.GetProperty("phase").GetString());
+                Assert.True(stagedDoc.RootElement.GetProperty("staged").GetBoolean());
+                Assert.True(stagedDoc.RootElement.GetProperty("ipc_sent").GetBoolean());
+                Assert.True(stagedDoc.RootElement.GetProperty("flash_logged").GetBoolean());
+                Assert.Equal(1, stagedDoc.RootElement.GetProperty("active_tasks").GetInt32());
+                Assert.Equal(JsonValueKind.Null, stagedDoc.RootElement.GetProperty("last_error").ValueKind);
+            }
+
+            Assert.Equal(AbiError.Ok, upperFlash2.Read("upper_log.txt", out byte[] upperStagedLogBytes));
+            string upperStagedLog = Encoding.UTF8.GetString(upperStagedLogBytes);
+            Assert.Contains("UPPER_BOOT", upperStagedLog, StringComparison.Ordinal);
+            Assert.Contains("STAGE_SEP ut=11.55", upperStagedLog, StringComparison.Ordinal);
+
+            // Tick booster -> receives IPC handoff, logs to Flash, commands ~0.25 throttle + retrograde steering.
+            uint boosterTick = 0u;
+            TelemetryFrame boosterTlm = MakeM6FlightTelemetry(11.6, 13_550.0, boosterTick++);
+            ControlCommand boosterCmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, booster.Tick(ref boosterTlm, ref boosterCmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            Assert.True((boosterCmd.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0);
+            Assert.True((boosterCmd.ModeFlags & (uint)ControlModeFlags.Throttle) != 0);
+            Assert.InRange(boosterCmd.Throttle, 0.249f, 0.251f);
+            Quatd q = boosterCmd.CookedTargetEci;
+            Vec3d noseDir = new Vec3d(
+                1.0 - 2.0 * (q.Y * q.Y + q.Z * q.Z),
+                2.0 * (q.X * q.Y + q.W * q.Z),
+                2.0 * (q.X * q.Z - q.W * q.Y));
+            Assert.True(noseDir.Y < -0.99, $"Expected surface retrograde (-Y), got ({noseDir.X}, {noseDir.Y}, {noseDir.Z})");
+
+            using (JsonDocument boosterActiveDoc = JsonDocument.Parse(SendCommand(booster, "booster_status")))
+            {
+                Assert.Equal("Active", boosterActiveDoc.RootElement.GetProperty("phase").GetString());
+                Assert.True(boosterActiveDoc.RootElement.GetProperty("handoff_received").GetBoolean());
+                Assert.Equal("upper", boosterActiveDoc.RootElement.GetProperty("handoff_sender").GetString());
+                Assert.Equal(1u, boosterActiveDoc.RootElement.GetProperty("handoff_channel").GetUInt32());
+                Assert.True(boosterActiveDoc.RootElement.GetProperty("flash_logged").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, boosterActiveDoc.RootElement.GetProperty("last_error").ValueKind);
+            }
+
+            Assert.Equal(AbiError.Ok, boosterFlash.Read("booster_log.txt", out byte[] boosterLogBytes));
+            string boosterLog = Encoding.UTF8.GetString(boosterLogBytes);
+            Assert.Contains("BOOSTER_BOOT", boosterLog, StringComparison.Ordinal);
+            Assert.Contains("HANDOFF", boosterLog, StringComparison.Ordinal);
+            Assert.Contains("sender=upper ch=1", boosterLog, StringComparison.Ordinal);
+
+            // Advance booster UT by >= 3.0 s -> BurnComplete with throttle == 0.0 and retrograde hold active.
+            boosterTlm = MakeM6FlightTelemetry(14.6, 12_000.0, boosterTick++);
+            boosterCmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, booster.Tick(ref boosterTlm, ref boosterCmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            Assert.Equal(0.0f, boosterCmd.Throttle);
+            Assert.True((boosterCmd.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0);
+            using (JsonDocument boosterDoneDoc = JsonDocument.Parse(SendCommand(booster, "booster_status")))
+            {
+                Assert.Equal("BurnComplete", boosterDoneDoc.RootElement.GetProperty("phase").GetString());
+            }
+        }
+
+        [Fact]
+        public void M6Upper_TumbleWatchdogAbortsAfterSustainedTumble()
+        {
+            byte[] upperWasm = TestFixtures.LoadWasm("upper_m6.wasm");
+            using var engine = TestFixtures.CreateEngine();
+            using var module = engine.CompileModule(upperWasm);
+
+            Guid vesselId = Guid.NewGuid();
+            var router = new IpcRouter();
+            router.RegisterCore(101UL, vesselId, "upper", enabled: true);
+
+            var flash = new FlashVolume();
+            var dispatcher = new M6FsIpcDispatcher(flash, router, 101UL, vesselId);
+            using var instance = engine.Instantiate(module, dispatcher);
+
+            Assert.Equal(KwasmStatus.Ok, instance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            // Hold excessive SteeringErrorRad (1.0 rad > 35 deg) at 1000 m for 1.5 s, then clear briefly -> must reset.
+            uint tick = 0u;
+            TelemetryFrame tlm = MakeM6FlightTelemetry(20.0, 1_000.0, tick++);
+            tlm.SteeringErrorRad = 1.0;
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Abort) == 0);
+
+            tlm = MakeM6FlightTelemetry(21.5, 1_000.0, tick++);
+            tlm.SteeringErrorRad = 1.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Abort) == 0);
+
+            tlm = MakeM6FlightTelemetry(21.6, 1_000.0, tick++);
+            tlm.SteeringErrorRad = 0.05;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Abort) == 0);
+
+            using (JsonDocument midDoc = JsonDocument.Parse(SendCommand(instance, "upper_status")))
+            {
+                Assert.False(midDoc.RootElement.GetProperty("watchdog_tripped").GetBoolean());
+                Assert.Equal("Ascent", midDoc.RootElement.GetProperty("phase").GetString());
+            }
+
+            // Hold excessive SteeringErrorRad continuously for >= 2.0 s -> WatchdogTriggered + Abort + Flash log.
+            tlm = MakeM6FlightTelemetry(22.0, 1_000.0, tick++);
+            tlm.SteeringErrorRad = 1.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Abort) == 0);
+
+            tlm = MakeM6FlightTelemetry(23.5, 1_000.0, tick++);
+            tlm.SteeringErrorRad = 1.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Abort) == 0);
+
+            tlm = MakeM6FlightTelemetry(24.05, 1_000.0, tick++);
+            tlm.SteeringErrorRad = 1.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Abort) != 0);
+            Assert.Equal(0.0f, cmd.Throttle);
+
+            using (JsonDocument abortedDoc = JsonDocument.Parse(SendCommand(instance, "upper_status")))
+            {
+                Assert.True(abortedDoc.RootElement.GetProperty("watchdog_tripped").GetBoolean());
+                Assert.Equal("WatchdogTriggered", abortedDoc.RootElement.GetProperty("phase").GetString());
+                Assert.Equal(0, abortedDoc.RootElement.GetProperty("active_tasks").GetInt32());
+            }
+
+            Assert.Equal(AbiError.Ok, flash.Read("upper_log.txt", out byte[] logBytes));
+            string log = Encoding.UTF8.GetString(logBytes);
+            Assert.Contains("WATCHDOG_ABORT", log, StringComparison.Ordinal);
+        }
     }
 }

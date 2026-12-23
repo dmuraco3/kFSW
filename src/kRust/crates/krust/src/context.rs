@@ -1,10 +1,13 @@
 //! Host facade (`FlightContext`) and native test mock (`MockFlightContext`).
 
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Display, Write};
 use core::ops::{Deref, DerefMut};
+
+use crate::fs_ipc::{validate_and_normalize_path, IpcMessage, Volume};
 
 /// Diagnostic log severity matching `krust_sys::LOG_*`.
 #[repr(u32)]
@@ -213,6 +216,10 @@ pub(crate) struct MockState {
     pub(crate) world: crate::world::MockWorld,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) tracker: crate::handles::MockHandleTracker,
+    pub(crate) flash_files: BTreeMap<String, Vec<u8>>,
+    pub(crate) archive_files: BTreeMap<String, Vec<u8>>,
+    pub(crate) ipc_inbox: VecDeque<IpcMessage>,
+    pub(crate) ipc_outbox: Vec<(String, u32, Vec<u8>)>,
 }
 
 pub(crate) enum ContextBackend {
@@ -462,11 +469,71 @@ impl MockFlightContext {
         state.tracker.clear();
     }
 
+    pub fn seed_file(&mut self, vol: Volume, path: &str, data: &[u8]) {
+        let norm = validate_and_normalize_path(path).expect("seed_file: invalid virtual path");
+        let state = self.mock_state_mut();
+        match vol {
+            Volume::Flash => {
+                state.flash_files.insert(norm, data.to_vec());
+            }
+            Volume::Archive => {
+                state.archive_files.insert(norm, data.to_vec());
+            }
+        }
+    }
+
+    pub fn mock_file(&self, vol: Volume, path: &str) -> Option<&[u8]> {
+        let norm = validate_and_normalize_path(path).ok()?;
+        let state = self.mock_state();
+        match vol {
+            Volume::Flash => state.flash_files.get(&norm).map(Vec::as_slice),
+            Volume::Archive => state.archive_files.get(&norm).map(Vec::as_slice),
+        }
+    }
+
+    pub fn push_mock_ipc(&mut self, sender: &str, channel: u32, data: &[u8]) {
+        assert!(
+            !sender.chars().any(char::is_control),
+            "push_mock_ipc: sender must not contain control characters"
+        );
+        let trimmed = sender.trim();
+        assert!(
+            trimmed.len() <= crate::fs_ipc::MAX_IPC_TAG_BYTES,
+            "push_mock_ipc: sender exceeds MAX_IPC_TAG_BYTES"
+        );
+        assert!(
+            data.len() <= crate::fs_ipc::MAX_IPC_PAYLOAD_BYTES,
+            "push_mock_ipc: payload exceeds MAX_IPC_PAYLOAD_BYTES"
+        );
+        let effective_sender = if trimmed.is_empty() {
+            "cpu_mock"
+        } else {
+            trimmed
+        };
+        self.mock_state_mut().ipc_inbox.push_back(IpcMessage {
+            sender: String::from(effective_sender),
+            channel,
+            data: data.to_vec(),
+        });
+    }
+
+    pub fn mock_ipc_outbox(&self) -> &[(String, u32, Vec<u8>)] {
+        &self.mock_state().ipc_outbox
+    }
+
+    pub fn clear_mock_ipc_outbox(&mut self) {
+        self.mock_state_mut().ipc_outbox.clear();
+    }
+
     pub fn clear(&mut self) {
         let state = self.mock_state_mut();
         state.logs.clear();
         state.hud_messages.clear();
         state.status = None;
+        state.flash_files.clear();
+        state.archive_files.clear();
+        state.ipc_inbox.clear();
+        state.ipc_outbox.clear();
     }
 }
 

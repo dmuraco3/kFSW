@@ -22,7 +22,9 @@ namespace kFSW.Parts
         private const int MaxQueuedActions = 64;
         private const int IdleSampleIntervalTicks = 24;
         private const long MaxWasmFileBytes = 16L * 1024 * 1024;
+        private const int MaxFlashFileNodes = 512;
         private const string HexAlphabet = "0123456789abcdef";
+        private const string FlashFileNodeName = "FLASH_FILE";
 
         private enum PendingActionKind
         {
@@ -208,9 +210,30 @@ namespace kFSW.Parts
 
         public LogRingBuffer LogBuffer { get; } = new LogRingBuffer(512);
 
+        public FlashVolume Flash { get; } = new FlashVolume(FlashVolume.DefaultQuotaBytes);
+
         public Vessel? CurrentVessel => _boundVessel ?? vessel;
 
         public uint PartFlightId => part != null ? part.flightID : 0u;
+
+        public ulong IpcCoreId
+        {
+            get
+            {
+                uint flightId = PartFlightId;
+                if (flightId != 0u)
+                {
+                    return flightId;
+                }
+
+                if (part != null)
+                {
+                    return unchecked((uint)part.GetInstanceID()) | (1UL << 32);
+                }
+
+                return unchecked((uint)GetInstanceID()) | (1UL << 33);
+            }
+        }
 
         public bool IsFaultedOrBrownout => State == VmState.Faulted || State == VmState.Brownout;
 
@@ -225,7 +248,7 @@ namespace kFSW.Parts
             base.OnLoad(node);
             // Strictly metadata only: never touch vessel, KFSWExecutive, or KwasmInstance in OnLoad.
             bootFile ??= string.Empty;
-            cpuTag ??= string.Empty;
+            cpuTag = SanitizeCpuTag(cpuTag);
             programPath ??= string.Empty;
             programSha256 ??= string.Empty;
             _fuelBudget = ParseFuelBudget(fuelBudgetStr);
@@ -296,10 +319,12 @@ namespace kFSW.Parts
             }
 
             _hasSavedSnapshot = _loadedVmState != VmState.Idle && !string.IsNullOrEmpty(programPath);
+            LoadFlashFiles(node);
         }
 
         public override void OnSave(ConfigNode node)
         {
+            cpuTag = SanitizeCpuTag(cpuTag);
             fuelBudgetStr = _fuelBudget.ToString(CultureInfo.InvariantCulture);
             base.OnSave(node);
 
@@ -307,6 +332,8 @@ namespace kFSW.Parts
             {
                 return;
             }
+
+            SaveFlashFiles(node);
 
             bool isEditorScene = HighLogic.LoadedSceneIsEditor || HighLogic.LoadedScene == GameScenes.EDITOR;
 
@@ -474,6 +501,48 @@ namespace kFSW.Parts
         public void SetStatusLine(string text)
         {
             _statusLine = KFSWHostDispatcher.SanitizeSingleLine(text, 160);
+        }
+
+        public void SetCpuTag(string? newTag)
+        {
+            if (!TrySetCpuTag(newTag, out string error))
+            {
+                LogBuffer.Add(LogLevel.Warn, error, CurrentMet);
+            }
+        }
+
+        public bool TrySetCpuTag(string? newTag, out string error)
+        {
+            string sanitized = SanitizeCpuTag(newTag);
+            int utf8Bytes = Encoding.UTF8.GetByteCount(sanitized);
+            if (utf8Bytes > IpcRouter.MaxTagBytes)
+            {
+                error = "CPU tag exceeds " + IpcRouter.MaxTagBytes.ToString(CultureInfo.InvariantCulture) + " UTF-8 byte limit (" + utf8Bytes.ToString(CultureInfo.InvariantCulture) + " B).";
+                return false;
+            }
+
+            cpuTag = sanitized;
+            error = string.Empty;
+            KFSWExecutive.Instance?.SyncCoreRegistration(this);
+            return true;
+        }
+
+        internal void SyncVesselBinding()
+        {
+            if (_cleanedUp || vessel == null)
+            {
+                return;
+            }
+
+            if (vessel != _boundVessel)
+            {
+                HandleBoundVesselTransition();
+            }
+            else
+            {
+                _sampler.RefreshCaches(vessel);
+                _injector.RefreshTorqueProviders(vessel);
+            }
         }
 
         private void Update()
@@ -651,6 +720,7 @@ namespace kFSW.Parts
                 }
 
                 LogBuffer.Add(LogLevel.Info, "Core disabled.", CurrentMet);
+                KFSWExecutive.Instance?.SyncCoreRegistration(this);
                 if (_boundVessel != null)
                 {
                     KFSWExecutive.Instance?.RecomputeControlAuthority(_boundVessel);
@@ -659,6 +729,7 @@ namespace kFSW.Parts
             else
             {
                 LogBuffer.Add(LogLevel.Info, "Core enabled.", CurrentMet);
+                KFSWExecutive.Instance?.SyncCoreRegistration(this);
                 if (_boundVessel != null)
                 {
                     KFSWExecutive.Instance?.RecomputeControlAuthority(_boundVessel);
@@ -1854,6 +1925,126 @@ namespace kFSW.Parts
                 node.RemoveValue(StatePersistence.KeyStateSchemaVersion);
                 node.RemoveValue(StatePersistence.KeyStateBase64);
             }
+        }
+
+        private void LoadFlashFiles(ConfigNode? node)
+        {
+            Flash.Clear();
+            if (node == null)
+            {
+                return;
+            }
+
+            ConfigNode[] flashNodes = node.GetNodes(FlashFileNodeName);
+            if (flashNodes == null || flashNodes.Length == 0)
+            {
+                return;
+            }
+
+            int count = flashNodes.Length;
+            if (count > MaxFlashFileNodes)
+            {
+                Debug.LogWarning("[kFSW] FLASH_FILE node count (" +
+                                 count.ToString(CultureInfo.InvariantCulture) +
+                                 ") exceeds limit (" +
+                                 MaxFlashFileNodes.ToString(CultureInfo.InvariantCulture) +
+                                 "); ignoring excess nodes.");
+                count = MaxFlashFileNodes;
+            }
+
+            long maxBase64Chars = ((Flash.QuotaBytes + 2L) / 3L) * 4L + 4096L;
+            for (int i = 0; i < count; i++)
+            {
+                ConfigNode fileNode = flashNodes[i];
+                if (fileNode == null || !fileNode.HasValue("path") || !fileNode.HasValue("data"))
+                {
+                    Debug.LogWarning("[kFSW] Ignored malformed FLASH_FILE node missing 'path' or 'data'.");
+                    continue;
+                }
+
+                string rawPath = fileNode.GetValue("path") ?? string.Empty;
+                string rawData = fileNode.GetValue("data") ?? string.Empty;
+                if (rawData.Length > maxBase64Chars)
+                {
+                    Debug.LogWarning("[kFSW] Ignored oversized FLASH_FILE '" + rawPath + "' (" +
+                                     rawData.Length.ToString(CultureInfo.InvariantCulture) + " Base64 chars).");
+                    continue;
+                }
+
+                if (!Flash.TryImportBase64(rawPath, rawData, out AbiError err))
+                {
+                    Debug.LogWarning("[kFSW] Ignored invalid FLASH_FILE '" + rawPath + "' (" + err + ").");
+                }
+            }
+        }
+
+        private void SaveFlashFiles(ConfigNode node)
+        {
+            node.RemoveNodes(FlashFileNodeName);
+            IReadOnlyList<KeyValuePair<string, string>> entries = Flash.ExportBase64();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                ConfigNode fileNode = node.AddNode(FlashFileNodeName);
+                fileNode.AddValue("path", entries[i].Key);
+                fileNode.AddValue("data", entries[i].Value);
+            }
+        }
+
+        private static string SanitizeCpuTag(string? rawTag)
+        {
+            if (string.IsNullOrWhiteSpace(rawTag))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = rawTag!.Trim();
+            bool needsSanitize = false;
+            bool prevRawSlash = false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char ch = trimmed[i];
+                if (char.IsControl(ch) || ch == '{' || ch == '}' || ch == '=' || (ch == '/' && prevRawSlash))
+                {
+                    needsSanitize = true;
+                    break;
+                }
+
+                prevRawSlash = ch == '/';
+            }
+
+            if (!needsSanitize)
+            {
+                return trimmed;
+            }
+
+            StringBuilder sb = new StringBuilder(trimmed.Length);
+            bool prevWrittenSlash = false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char ch = trimmed[i];
+                if (char.IsControl(ch) || ch == '{' || ch == '}' || ch == '=')
+                {
+                    continue;
+                }
+
+                if (ch == '/')
+                {
+                    if (prevWrittenSlash)
+                    {
+                        continue;
+                    }
+
+                    prevWrittenSlash = true;
+                }
+                else
+                {
+                    prevWrittenSlash = false;
+                }
+
+                sb.Append(ch);
+            }
+
+            return sb.ToString().Trim();
         }
 
         private void EnsureBuffers()

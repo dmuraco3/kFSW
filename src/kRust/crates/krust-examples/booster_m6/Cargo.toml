@@ -1,0 +1,18 @@
+[package]
+name = "booster_m6"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference Milestone 6 booster flight computer (IPC handoff, Flash, cooked steering, no_std postcard)"
+
+[lib]
+name = "booster_m6"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+krust = { path = "../../krust", default-features = false, features = ["postcard"] }
+serde.workspace = true
+
+[dev-dependencies]
+krust = { path = "../../krust", features = ["std", "json", "postcard"] }
+postcard.workspace = true

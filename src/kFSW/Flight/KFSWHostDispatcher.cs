@@ -23,6 +23,7 @@ namespace kFSW.Flight
         private readonly PartWorldService _parts;
         private readonly OrbitWorldService _orbits;
         private readonly TargetAndVisualService _visuals;
+        private readonly StorageAndIpcService _storageAndIpc;
         private readonly byte[] _scratch = new byte[ScratchCapacity];
 
         public KFSWHostDispatcher(ModuleKFSWCore core)
@@ -32,6 +33,7 @@ namespace kFSW.Flight
             _parts = new PartWorldService(_core, _handles);
             _orbits = new OrbitWorldService(_core, _handles);
             _visuals = new TargetAndVisualService(_core, _handles);
+            _storageAndIpc = new StorageAndIpcService(_core);
             _handles.SetReleaseCallback(_visuals.OnHandleReleased);
             _handles.SetValidityCallback(IsHandleTargetAlive);
         }
@@ -229,6 +231,29 @@ namespace kFSW.Flight
 
                 case KwasmImportId.HostVecdrawDestroy:
                     return _visuals.HandleVecdrawDestroy(memory, ref args);
+
+                // M6 Virtual Flash & Archive Storage
+                case KwasmImportId.HostFsRead:
+                    return _storageAndIpc.HandleFsRead(memory, ref args);
+
+                case KwasmImportId.HostFsWrite:
+                    return _storageAndIpc.HandleFsWrite(memory, ref args);
+
+                case KwasmImportId.HostFsDelete:
+                    return _storageAndIpc.HandleFsDelete(memory, ref args);
+
+                case KwasmImportId.HostFsList:
+                    return _storageAndIpc.HandleFsList(memory, ref args);
+
+                // M6 Inter-CPU Messaging (IPC) & AddOn Bridge
+                case KwasmImportId.HostIpcSend:
+                    return _storageAndIpc.HandleIpcSend(memory, ref args);
+
+                case KwasmImportId.HostIpcRecv:
+                    return _storageAndIpc.HandleIpcRecv(memory, ref args);
+
+                case KwasmImportId.HostAddonCall:
+                    return (long)AbiError.Unsupported;
 
                 default:
                     return (long)AbiError.Unsupported;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using kFSW.Core;
 using Xunit;
 
@@ -192,6 +193,9 @@ namespace kWASM.Tests
             Assert.Contains("Layer 1 Host Commands:", fullHelp);
             Assert.Contains("STATUS", fullHelp);
             Assert.Contains("RELOAD [--keep-state|--clean]", fullHelp);
+            Assert.Contains("LS [flash|archive]", fullHelp);
+            Assert.Contains("CAT <path> [--archive]", fullHelp);
+            Assert.Contains("RM <path>", fullHelp);
             Assert.Contains("Layer 2 Guest Commands:", fullHelp);
             Assert.Contains("ping", fullHelp);
             Assert.Contains("Reply pong", fullHelp);
@@ -227,13 +231,54 @@ namespace kWASM.Tests
             Assert.Equal("STATUS", completed);
             Assert.Equal(new[] { "STATUS" }, matches);
 
-            // Ambiguous Layer 1 prefix returns longest common prefix ("RE")
+            // Ambiguous Layer 1 prefix returns longest common prefix ("R")
             completed = CommandProcessor.Complete("r", files, guest, out matches);
-            Assert.Equal("RE", completed, ignoreCase: true);
-            Assert.Equal(3, matches.Count);
+            Assert.Equal("R", completed, ignoreCase: true);
+            Assert.Equal(4, matches.Count);
             Assert.Contains("RELOAD", matches);
             Assert.Contains("RESUME", matches);
             Assert.Contains("REBOOT", matches);
+            Assert.Contains("RM", matches);
+
+            completed = CommandProcessor.Complete("rm", files, guest, out matches);
+            Assert.Equal("RM", completed);
+            Assert.Equal(new[] { "RM" }, matches);
+
+            completed = CommandProcessor.Complete("ca", files, guest, out matches);
+            Assert.Equal("CAT", completed);
+            Assert.Equal(new[] { "CAT" }, matches);
+
+            completed = CommandProcessor.Complete("l", files, guest, out matches);
+            Assert.Equal("L", completed, ignoreCase: true);
+            Assert.Equal(2, matches.Count);
+            Assert.Contains("LOAD", matches);
+            Assert.Contains("LS", matches);
+
+            completed = CommandProcessor.Complete("ls", files, guest, out matches);
+            Assert.Equal("LS", completed);
+            Assert.Equal(new[] { "LS" }, matches);
+
+            completed = CommandProcessor.Complete("LS ", files, guest, out matches);
+            Assert.Equal("LS ", completed);
+            Assert.Equal(2, matches.Count);
+            Assert.Contains("flash", matches);
+            Assert.Contains("archive", matches);
+
+            completed = CommandProcessor.Complete("ls f", files, guest, out matches);
+            Assert.Equal("ls flash", completed);
+            Assert.Equal(new[] { "flash" }, matches);
+
+            completed = CommandProcessor.Complete("LS A", files, guest, out matches);
+            Assert.Equal("LS archive", completed);
+            Assert.Equal(new[] { "archive" }, matches);
+
+            completed = CommandProcessor.Complete("CAT -", files, guest, out matches);
+            Assert.Equal("CAT --archive", completed);
+            Assert.Equal(new[] { "--archive" }, matches);
+
+            completed = CommandProcessor.Complete("CAT \"my file.txt\" --a", files, guest, out matches);
+            Assert.Equal("CAT \"my file.txt\" --archive", completed);
+            Assert.Equal(new[] { "--archive" }, matches);
 
             completed = CommandProcessor.Complete("res", files, guest, out matches);
             Assert.Equal("RESUME", completed);
@@ -356,6 +401,136 @@ namespace kWASM.Tests
         {
             Assert.Equal(expectedDrainInUpdate, CommandProcessor.ShouldDrainInUpdate(vesselLoaded, vesselPacked, isPaused));
             Assert.Equal(expectedAllowGuestInUpdate, CommandProcessor.ShouldDrainGuestCommandsInUpdate(vesselLoaded, vesselPacked, isPaused));
+        }
+
+        [Fact]
+        public void ParseLsVolumesAndRejectsInvalidArgs()
+        {
+            ParsedCommand def = CommandProcessor.Parse("ls");
+            Assert.Equal(CommandKind.Ls, def.Kind);
+            Assert.Equal("flash", def.Argument);
+
+            ParsedCommand flashUpper = CommandProcessor.Parse("  LS   FLASH ");
+            Assert.Equal(CommandKind.Ls, flashUpper.Kind);
+            Assert.Equal("flash", flashUpper.Argument);
+
+            ParsedCommand archiveMixed = CommandProcessor.Parse("ls ArChIvE");
+            Assert.Equal(CommandKind.Ls, archiveMixed.Kind);
+            Assert.Equal("archive", archiveMixed.Argument);
+
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("LS disk").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("LS flash extra").Kind);
+        }
+
+        [Fact]
+        public void ParseCatFlashArchiveQuotedAndErrors()
+        {
+            ParsedCommand flashDefault = CommandProcessor.Parse("cat telemetry/config.json");
+            Assert.Equal(CommandKind.Cat, flashDefault.Kind);
+            Assert.Equal("telemetry/config.json", flashDefault.Argument);
+            Assert.False(flashDefault.FlagArchive);
+
+            ParsedCommand pathThenFlag = CommandProcessor.Parse("CAT notes.txt --archive");
+            Assert.Equal(CommandKind.Cat, pathThenFlag.Kind);
+            Assert.Equal("notes.txt", pathThenFlag.Argument);
+            Assert.True(pathThenFlag.FlagArchive);
+
+            ParsedCommand flagThenPath = CommandProcessor.Parse("cat --ARCHIVE \"my logs/flight 1.txt\"");
+            Assert.Equal(CommandKind.Cat, flagThenPath.Kind);
+            Assert.Equal("my logs/flight 1.txt", flagThenPath.Argument);
+            Assert.True(flagThenPath.FlagArchive);
+
+            ParsedCommand quotedThenFlag = CommandProcessor.Parse("CAT \"my logs/flight 1.txt\" --archive");
+            Assert.Equal(CommandKind.Cat, quotedThenFlag.Kind);
+            Assert.Equal("my logs/flight 1.txt", quotedThenFlag.Argument);
+            Assert.True(quotedThenFlag.FlagArchive);
+
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("CAT").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("CAT --archive").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("CAT \"\"").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("CAT \"unterminated").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("CAT notes.txt --bogus").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("CAT a.txt b.txt").Kind);
+        }
+
+        [Fact]
+        public void ParseRmFlashOnlyQuotedAndErrors()
+        {
+            ParsedCommand unquoted = CommandProcessor.Parse("rm old_log.txt");
+            Assert.Equal(CommandKind.Rm, unquoted.Kind);
+            Assert.Equal("old_log.txt", unquoted.Argument);
+
+            ParsedCommand quoted = CommandProcessor.Parse("RM \"logs/old flight.txt\"");
+            Assert.Equal(CommandKind.Rm, quoted.Kind);
+            Assert.Equal("logs/old flight.txt", quoted.Argument);
+
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("RM").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("RM \"\"").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("RM \"unterminated").Kind);
+            Assert.Equal(CommandKind.ParseError, CommandProcessor.Parse("RM a.txt b.txt").Kind);
+
+            ParsedCommand archiveAfter = CommandProcessor.Parse("RM file.txt --archive");
+            Assert.Equal(CommandKind.ParseError, archiveAfter.Kind);
+            Assert.Contains("Flash only", archiveAfter.ErrorMessage);
+
+            ParsedCommand archiveBefore = CommandProcessor.Parse("RM --ARCHIVE file.txt");
+            Assert.Equal(CommandKind.ParseError, archiveBefore.Kind);
+            Assert.Contains("Flash only", archiveBefore.ErrorMessage);
+        }
+
+        [Fact]
+        public void ParseFileListJsonAndFormatCatOutputHandleBinaryUtf8TruncationAndSanitization()
+        {
+            List<FileListEntry> parsed = CommandProcessor.ParseFileListJson(
+                "[{\"name\":\"z.txt\",\"size\":42},{\"name\":\"a/b.cfg\",\"size\":1024}]");
+            Assert.Equal(2, parsed.Count);
+            Assert.Equal("a/b.cfg", parsed[0].Name);
+            Assert.Equal(1024L, parsed[0].Size);
+            Assert.Equal("z.txt", parsed[1].Name);
+            Assert.Equal(42L, parsed[1].Size);
+            Assert.Empty(CommandProcessor.ParseFileListJson("[]"));
+            Assert.Empty(CommandProcessor.ParseFileListJson("{broken"));
+
+            // .wasm files are always treated as binary even if payload is small/empty
+            string wasmMsg = CommandProcessor.FormatCatOutput("guidance.WASM", new byte[] { 0x00, 0x61, 0x73, 0x6D }, out bool isBin, out _);
+            Assert.True(isBin);
+            Assert.Contains("Binary file (4 B)", wasmMsg);
+
+            // NUL byte triggers binary notice
+            string nulMsg = CommandProcessor.FormatCatOutput("blob.dat", new byte[] { (byte)'A', 0x00, (byte)'B' }, out isBin, out _);
+            Assert.True(isBin);
+            Assert.Contains("Binary file (3 B)", nulMsg);
+
+            // High control-character ratio triggers binary notice
+            byte[] ctrlBytes = new byte[20];
+            for (int i = 0; i < ctrlBytes.Length; i++) ctrlBytes[i] = 0x01;
+            CommandProcessor.FormatCatOutput("ctrl.dat", ctrlBytes, out isBin, out _);
+            Assert.True(isBin);
+
+            // Empty file
+            string emptyOut = CommandProcessor.FormatCatOutput("empty.txt", Array.Empty<byte>(), out isBin, out bool isEmpty);
+            Assert.False(isBin);
+            Assert.True(isEmpty);
+            Assert.Equal(string.Empty, emptyOut);
+
+            // Sanitizes < / >, normalizes \r\n -> \n, strips unsafe control chars while preserving \t
+            byte[] textBytes = Encoding.UTF8.GetBytes("line1\r\n<color=red>\t\x07ok\x7F</color>");
+            string safeOut = CommandProcessor.FormatCatOutput("note.txt", textBytes, out isBin, out isEmpty);
+            Assert.False(isBin);
+            Assert.False(isEmpty);
+            Assert.Equal("line1\n\u2039color=red\u203A\tok\u2039/color\u203A", safeOut);
+
+            // 8 KiB cap avoids splitting a multi-byte UTF-8 sequence at byte 8192
+            byte[] big = new byte[CommandProcessor.MaxCatBytes + 10];
+            for (int i = 0; i < big.Length; i++) big[i] = (byte)'a';
+            // Place a 3-byte UTF-8 character ('€' = E2 82 AC) straddling boundary [8190..8192]
+            big[CommandProcessor.MaxCatBytes - 2] = 0xE2;
+            big[CommandProcessor.MaxCatBytes - 1] = 0x82;
+            big[CommandProcessor.MaxCatBytes] = 0xAC;
+            string truncatedOut = CommandProcessor.FormatCatOutput("big.txt", big, out isBin, out isEmpty);
+            Assert.False(isBin);
+            Assert.DoesNotContain('\uFFFD', truncatedOut);
+            Assert.EndsWith($"... [truncated, {big.Length} B total]", truncatedOut);
         }
     }
 }

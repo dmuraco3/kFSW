@@ -212,6 +212,9 @@ Handled directly in C# by `ModuleKFSWCore` regardless of guest VM state:
 - `PARTS [filter]` — Lists parts on the current vessel (index, name, tag, stage) for quick discovery without compiling a `.wasm`.
 - `INSPECT <part_idx>` — Prints all `PartModule` names, `BaseField`s, `BaseEvent`s, and `BaseAction`s on a part (replaces kOS's REPL for discovering KSP reflection string names).
 - `TLM` — Prints a formatted live snapshot of key `TelemetryFrame` fields (altitude, orbit, velocity, attitude, mass, thrust, stage).
+- `LS [flash|archive]` — Lists files and byte sizes on virtual `Flash` (default) or host `Archive`.
+- `CAT <path> [--archive]` — Prints a UTF-8 text file from `Flash` (default) or `Archive` (capped at 8 KiB; binary/`.wasm` files print a summary notice).
+- `RM <path>` — Deletes a file from virtual `Flash` (Flash-only; host `Archive` files cannot be deleted from the terminal).
 - `HELP [cmd]` — Lists both Layer 1 host commands and Layer 2 guest commands (with typed signatures & descriptions).
 
 ### Layer 2: Extensible Guest Telecommands (`#[krust::commands]`)
@@ -259,7 +262,7 @@ KSP invokes `PartModule.OnLoad(ConfigNode)` during game startup on **part prefab
 ### 8.1 Career Progression & Computer Tiers
 To fit naturally into KSP Career & Science modes, `ModuleKFSWCore` supports **tiered avionics parts** configured in `.cfg` files across three hardware axes (with Flash quotas sized realistically for compiled Rust `std` `.wasm` binaries using size-optimized release profiles):
 
-| Tier | Tech Node (Target) | Flash Volume | Fuel / Tick (`50 Hz`) | Hardware Capabilities (`capabilities` bitmask) |
+| Tier | Tech Node (Target) | Flash Volume | CPU Cycles / Tick (`50 Hz`) | Hardware Capabilities (`capabilities` bitmask) |
 | :---: | :--- | :---: | :---: | :--- |
 | **Tier 1** *(Early Flight Computer)* | Flight Control / Electrics | 512 KiB | ~100k | `RAW_CONTROL`, **`COOKED_STEERING`**, basic telemetry, staging, terminal/telecommands, local `Flash` |
 | **Tier 2** *(Guidance Computer)* | Precision Eng. / Automation | 2 MiB | ~500k | Adds `ORBIT_SOLVER`, `MANEUVER_NODES`, `TIMEWARP`, `PART_REFLECTION` |
@@ -269,7 +272,7 @@ To fit naturally into KSP Career & Science modes, `ModuleKFSWCore` supports **ti
 - **Enforcement:**
   - **Load-Time Import Inspection:** On `LOAD`, `kWASM` inspects the `.wasm` module's import table before calling `kfsw_init` and rejects binaries requiring unsupported capabilities with a clear diagnostic (e.g., *"Cannot load `mun_transfer.wasm`: requires `MANEUVER_NODES` (Tier 2+ CPU)"*).
   - **Runtime Guard:** Calling a gated host import or control mode returns `ERR_CAPABILITY_UNSUPPORTED (-10)`.
-- **Settings Toggle (`UnlockAllCapabilities`):** A KSP Difficulty Settings toggle (default `false` in Career, `true` in Sandbox) disables **feature/capability gating only**, while **CPU speed (`fuelPerTick`) and Flash volume continue to scale with hardware tier** so upgrading avionics remains meaningful.
+- **Settings Toggle (`UnlockAllCapabilities`):** A KSP Difficulty Settings toggle (default `false` in Career, `true` in Sandbox) disables **feature/capability gating only**, while **CPU speed (`cyclesPerTick`) and Flash volume continue to scale with hardware tier** so upgrading avionics remains meaningful.
 
 ---
 

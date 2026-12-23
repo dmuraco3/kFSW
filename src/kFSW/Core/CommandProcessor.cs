@@ -22,7 +22,11 @@ namespace kFSW.Core
         Parts,
         Inspect,
         Tlm,
+        Ls,
+        Cat,
+        Rm,
         Archive,
+        Tag,
         Clear,
         Help,
         GuestCommand,
@@ -41,6 +45,8 @@ namespace kFSW.Core
         public bool HasNumericValue { get; }
         public ulong NumericValue { get; }
         public int PartIndex { get; }
+        public bool HasArgument { get; }
+        public bool FlagArchive { get; }
         public string ErrorMessage { get; }
 
         public ParsedCommand(
@@ -51,7 +57,9 @@ namespace kFSW.Core
             bool hasNumericValue = false,
             ulong numericValue = 0,
             int partIndex = -1,
-            string errorMessage = "")
+            string errorMessage = "",
+            bool hasArgument = false,
+            bool flagArchive = false)
         {
             Kind = kind;
             RawInput = rawInput ?? string.Empty;
@@ -61,6 +69,20 @@ namespace kFSW.Core
             NumericValue = numericValue;
             PartIndex = partIndex;
             ErrorMessage = errorMessage ?? string.Empty;
+            HasArgument = hasArgument;
+            FlagArchive = flagArchive;
+        }
+    }
+
+    public readonly struct FileListEntry
+    {
+        public string Name { get; }
+        public long Size { get; }
+
+        public FileListEntry(string name, long size)
+        {
+            Name = name ?? string.Empty;
+            Size = size;
         }
     }
 
@@ -70,6 +92,8 @@ namespace kFSW.Core
     /// </summary>
     public static class CommandProcessor
     {
+        public const int MaxCatBytes = 8 * 1024;
+
         public static readonly string[] BuiltInCommands =
         {
             "STATUS",
@@ -83,7 +107,11 @@ namespace kFSW.Core
             "PARTS",
             "INSPECT",
             "TLM",
+            "LS",
+            "CAT",
+            "RM",
             "ARCHIVE",
+            "TAG",
             "CLEAR",
             "HELP",
         };
@@ -92,6 +120,17 @@ namespace kFSW.Core
         {
             "--keep-state",
             "--clean",
+        };
+
+        private static readonly string[] LsVolumes =
+        {
+            "flash",
+            "archive",
+        };
+
+        private static readonly string[] CatFlags =
+        {
+            "--archive",
         };
 
         private readonly struct BuiltInHelpEntry
@@ -135,7 +174,11 @@ namespace kFSW.Core
             new BuiltInHelpEntry("PARTS", "PARTS [filter]", "List vessel parts, optionally filtered by case-insensitive substring."),
             new BuiltInHelpEntry("INSPECT", "INSPECT <part_idx>", "Inspect modules, fields, events, and actions on a vessel part."),
             new BuiltInHelpEntry("TLM", "TLM", "Print a snapshot of the latest telemetry frame."),
+            new BuiltInHelpEntry("LS", "LS [flash|archive]", "List files and byte sizes on virtual Flash (default) or Archive."),
+            new BuiltInHelpEntry("CAT", "CAT <path> [--archive]", "Print a UTF-8 text file from Flash (default) or Archive (8 KiB max)."),
+            new BuiltInHelpEntry("RM", "RM <path>", "Delete a file from virtual Flash (Flash-only)."),
             new BuiltInHelpEntry("ARCHIVE", "ARCHIVE [path|default]", "Show or update the default Archive folder for .wasm programs."),
+            new BuiltInHelpEntry("TAG", "TAG [name]", "Show or set this CPU's IPC tag (use TAG \"\" to clear)."),
             new BuiltInHelpEntry("CLEAR", "CLEAR", "Clear the terminal log output."),
             new BuiltInHelpEntry("HELP", "HELP [command]", "List Layer 1 and guest Layer 2 commands, or show details for one command."),
         };
@@ -214,6 +257,25 @@ namespace kFSW.Core
                         ? new ParsedCommand(CommandKind.Tlm, trimmed)
                         : Error(trimmed, "Usage: TLM (takes no arguments)");
 
+                case "LS":
+                    if (rest.Length == 0 || string.Equals(rest, "flash", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new ParsedCommand(CommandKind.Ls, trimmed, argument: "flash");
+                    }
+
+                    if (string.Equals(rest, "archive", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new ParsedCommand(CommandKind.Ls, trimmed, argument: "archive");
+                    }
+
+                    return Error(trimmed, "Usage: LS [flash|archive]");
+
+                case "CAT":
+                    return ParseCat(trimmed, rest);
+
+                case "RM":
+                    return ParseRm(trimmed, rest);
+
                 case "ABORT":
                     return new ParsedCommand(CommandKind.Abort, trimmed, argument: rest);
 
@@ -266,6 +328,24 @@ namespace kFSW.Core
                     }
 
                     return new ParsedCommand(CommandKind.Archive, trimmed, argument: archivePath);
+
+                case "TAG":
+                    if (rest.Length == 0)
+                    {
+                        return new ParsedCommand(CommandKind.Tag, trimmed, argument: string.Empty, hasArgument: false);
+                    }
+
+                    if (rest[0] == '"')
+                    {
+                        if (!TryParsePathArgument(rest, out string tagValue, out string tagErr))
+                        {
+                            return Error(trimmed, tagErr);
+                        }
+
+                        return new ParsedCommand(CommandKind.Tag, trimmed, argument: tagValue, hasArgument: true);
+                    }
+
+                    return new ParsedCommand(CommandKind.Tag, trimmed, argument: rest, hasArgument: true);
 
                 case "HELP":
                     return new ParsedCommand(CommandKind.Help, trimmed, argument: rest);
@@ -443,6 +523,41 @@ namespace kFSW.Core
                 return $"{verb} {completed}";
             }
 
+            if (upperVerb == "LS")
+            {
+                List<string> found = FilterByPrefix(LsVolumes, afterVerb);
+                matches = found;
+
+                if (found.Count == 0)
+                {
+                    return input;
+                }
+
+                string completed = found.Count == 1 ? found[0] : LongestCommonPrefix(found);
+                return $"{verb} {completed}";
+            }
+
+            if (upperVerb == "CAT")
+            {
+                int lastWs = LastIndexOfWhitespaceOutsideQuotes(afterVerb);
+                string prefix = lastWs < 0 ? string.Empty : afterVerb.Substring(0, lastWs + 1);
+                string activeToken = lastWs < 0 ? afterVerb : afterVerb.Substring(lastWs + 1);
+
+                if (activeToken.StartsWith("-", StringComparison.Ordinal))
+                {
+                    List<string> found = FilterByPrefix(CatFlags, activeToken);
+                    matches = found;
+
+                    if (found.Count == 0)
+                    {
+                        return input;
+                    }
+
+                    string completed = found.Count == 1 ? found[0] : LongestCommonPrefix(found);
+                    return $"{verb} {prefix}{completed}";
+                }
+            }
+
             if (upperVerb == "HELP")
             {
                 List<string> candidates = CollectCommandCandidates(guestCommands);
@@ -488,6 +603,460 @@ namespace kFSW.Core
         public static bool ShouldDrainGuestCommandsInUpdate(bool vesselLoaded, bool vesselPacked, bool isPaused)
         {
             return vesselLoaded && vesselPacked && !isPaused;
+        }
+
+        public static List<FileListEntry> ParseFileListJson(string? json)
+        {
+            List<FileListEntry> results = new List<FileListEntry>();
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return results;
+            }
+
+            try
+            {
+                string src = json!;
+                int pos = 0;
+                SkipWhitespace(src, ref pos);
+                if (pos >= src.Length || src[pos] != '[')
+                {
+                    return results;
+                }
+
+                pos++; // consume '['
+                while (pos < src.Length)
+                {
+                    int prevPos = pos;
+                    SkipWhitespace(src, ref pos);
+                    if (pos >= src.Length || src[pos] == ']')
+                    {
+                        break;
+                    }
+
+                    if (src[pos] == ',')
+                    {
+                        pos++;
+                        continue;
+                    }
+
+                    if (src[pos] == '{')
+                    {
+                        if (!TryReadFileListObject(src, ref pos, out FileListEntry entry, out bool hasEntry))
+                        {
+                            break;
+                        }
+
+                        if (hasEntry)
+                        {
+                            results.Add(entry);
+                        }
+                    }
+                    else
+                    {
+                        SkipJsonValue(src, ref pos);
+                    }
+
+                    if (pos <= prevPos)
+                    {
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore malformed file list JSON cleanly.
+            }
+
+            results.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+            return results;
+        }
+
+        public static string FormatCatOutput(string path, byte[]? data, out bool isBinary, out bool isEmpty)
+        {
+            byte[] bytes = data ?? Array.Empty<byte>();
+            isEmpty = bytes.Length == 0;
+
+            if (IsBinaryPayload(path, bytes))
+            {
+                isBinary = true;
+                return $"Binary file ({bytes.Length} B) — use LOAD for .wasm or inspect externally.";
+            }
+
+            isBinary = false;
+            if (isEmpty)
+            {
+                return string.Empty;
+            }
+
+            bool truncated = bytes.Length > MaxCatBytes;
+            int sliceLen = truncated ? MaxCatBytes : bytes.Length;
+
+            Decoder decoder = Encoding.UTF8.GetDecoder();
+            char[] chars = new char[Encoding.UTF8.GetMaxCharCount(sliceLen)];
+            int charCount = decoder.GetChars(bytes, 0, sliceLen, chars, 0, flush: !truncated);
+
+            StringBuilder sb = new StringBuilder(charCount + (truncated ? 48 : 0));
+            for (int i = 0; i < charCount; i++)
+            {
+                char ch = chars[i];
+                if (ch == '\r')
+                {
+                    if (i + 1 < charCount && chars[i + 1] == '\n')
+                    {
+                        i++;
+                    }
+
+                    sb.Append('\n');
+                }
+                else if (ch == '\n' || ch == '\t')
+                {
+                    sb.Append(ch);
+                }
+                else if (ch < 0x20 || ch == 0x7F)
+                {
+                    continue;
+                }
+                else if (ch == '<')
+                {
+                    sb.Append('\u2039');
+                }
+                else if (ch == '>')
+                {
+                    sb.Append('\u203A');
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+            }
+
+            if (truncated)
+            {
+                sb.Append('\n');
+                sb.Append($"... [truncated, {bytes.Length} B total]");
+            }
+
+            return sb.ToString();
+        }
+
+        private static bool IsBinaryPayload(string? path, byte[] bytes)
+        {
+            if (!string.IsNullOrEmpty(path) && path!.EndsWith(".wasm", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            int sampleLen = Math.Min(bytes.Length, MaxCatBytes);
+            if (sampleLen == 0)
+            {
+                return false;
+            }
+
+            int controlCount = 0;
+            for (int i = 0; i < sampleLen; i++)
+            {
+                byte b = bytes[i];
+                if (b == 0x00)
+                {
+                    return true;
+                }
+
+                if ((b < 0x20 && b != (byte)'\t' && b != (byte)'\r' && b != (byte)'\n') || b == 0x7F)
+                {
+                    controlCount++;
+                }
+            }
+
+            return controlCount * 10 > sampleLen;
+        }
+
+        private readonly struct ParsedToken
+        {
+            public readonly string Value;
+            public readonly bool WasQuoted;
+
+            public ParsedToken(string value, bool wasQuoted)
+            {
+                Value = value;
+                WasQuoted = wasQuoted;
+            }
+        }
+
+        private static ParsedCommand ParseCat(string rawInput, string rest)
+        {
+            if (rest.Length == 0)
+            {
+                return Error(rawInput, "Usage: CAT <path> [--archive]");
+            }
+
+            if (!TryTokenizeArguments(rest, out List<ParsedToken> tokens, out string tokErr))
+            {
+                return Error(rawInput, tokErr);
+            }
+
+            string? path = null;
+            bool flagArchive = false;
+
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                ParsedToken tok = tokens[i];
+                if (!tok.WasQuoted && string.Equals(tok.Value, "--archive", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (flagArchive)
+                    {
+                        return Error(rawInput, "Duplicate --archive flag. Usage: CAT <path> [--archive]");
+                    }
+
+                    flagArchive = true;
+                    continue;
+                }
+
+                if (!tok.WasQuoted && tok.Value.StartsWith("-", StringComparison.Ordinal))
+                {
+                    return Error(rawInput, $"Unknown CAT flag '{tok.Value}'. Usage: CAT <path> [--archive]");
+                }
+
+                if (path != null)
+                {
+                    return Error(rawInput, $"Unexpected argument '{tok.Value}'. Usage: CAT <path> [--archive]");
+                }
+
+                string trimmedPath = tok.Value.Trim();
+                if (trimmedPath.Length == 0)
+                {
+                    return Error(rawInput, "Usage: CAT <path> [--archive]");
+                }
+
+                path = trimmedPath;
+            }
+
+            if (path == null)
+            {
+                return Error(rawInput, "Usage: CAT <path> [--archive]");
+            }
+
+            return new ParsedCommand(CommandKind.Cat, rawInput, argument: path, flagArchive: flagArchive);
+        }
+
+        private static ParsedCommand ParseRm(string rawInput, string rest)
+        {
+            if (rest.Length == 0)
+            {
+                return Error(rawInput, "Usage: RM <path>");
+            }
+
+            if (!TryTokenizeArguments(rest, out List<ParsedToken> tokens, out string tokErr))
+            {
+                return Error(rawInput, tokErr);
+            }
+
+            string? path = null;
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                ParsedToken tok = tokens[i];
+                if (!tok.WasQuoted && string.Equals(tok.Value, "--archive", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Error(rawInput, "RM operates on Flash only (host Archive files cannot be deleted from the terminal).");
+                }
+
+                if (!tok.WasQuoted && tok.Value.StartsWith("-", StringComparison.Ordinal))
+                {
+                    return Error(rawInput, $"Unknown RM flag '{tok.Value}'. Usage: RM <path>");
+                }
+
+                if (path != null)
+                {
+                    return Error(rawInput, $"Unexpected argument '{tok.Value}'. Usage: RM <path>");
+                }
+
+                string trimmedPath = tok.Value.Trim();
+                if (trimmedPath.Length == 0)
+                {
+                    return Error(rawInput, "Usage: RM <path>");
+                }
+
+                path = trimmedPath;
+            }
+
+            if (path == null)
+            {
+                return Error(rawInput, "Usage: RM <path>");
+            }
+
+            return new ParsedCommand(CommandKind.Rm, rawInput, argument: path);
+        }
+
+        private static bool TryTokenizeArguments(string input, out List<ParsedToken> tokens, out string error)
+        {
+            tokens = new List<ParsedToken>();
+            error = string.Empty;
+            int i = 0;
+
+            while (i < input.Length)
+            {
+                while (i < input.Length && char.IsWhiteSpace(input[i]))
+                {
+                    i++;
+                }
+
+                if (i >= input.Length)
+                {
+                    break;
+                }
+
+                if (input[i] == '"')
+                {
+                    int closingQuote = input.IndexOf('"', i + 1);
+                    if (closingQuote < 0)
+                    {
+                        error = "Unterminated double quote in path argument.";
+                        return false;
+                    }
+
+                    if (closingQuote + 1 < input.Length && !char.IsWhiteSpace(input[closingQuote + 1]))
+                    {
+                        string trailing = input.Substring(closingQuote + 1).Trim();
+                        error = $"Unexpected trailing text after quoted path: '{trailing}'.";
+                        return false;
+                    }
+
+                    tokens.Add(new ParsedToken(input.Substring(i + 1, closingQuote - i - 1), wasQuoted: true));
+                    i = closingQuote + 1;
+                }
+                else
+                {
+                    int start = i;
+                    while (i < input.Length && !char.IsWhiteSpace(input[i]))
+                    {
+                        i++;
+                    }
+
+                    tokens.Add(new ParsedToken(input.Substring(start, i - start), wasQuoted: false));
+                }
+            }
+
+            return true;
+        }
+
+        private static int LastIndexOfWhitespaceOutsideQuotes(string text)
+        {
+            bool inQuotes = false;
+            int lastWs = -1;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch == '"')
+                {
+                    inQuotes = !inQuotes;
+                }
+                else if (!inQuotes && char.IsWhiteSpace(ch))
+                {
+                    lastWs = i;
+                }
+            }
+
+            return lastWs;
+        }
+
+        private static bool TryReadFileListObject(string src, ref int pos, out FileListEntry entry, out bool hasEntry)
+        {
+            entry = default;
+            hasEntry = false;
+            string name = string.Empty;
+            long size = 0L;
+            bool hasName = false;
+
+            pos++; // consume '{'
+            while (pos < src.Length)
+            {
+                int prevPos = pos;
+                SkipWhitespace(src, ref pos);
+                if (pos >= src.Length || src[pos] == ']')
+                {
+                    return false;
+                }
+
+                if (src[pos] == '}')
+                {
+                    pos++;
+                    if (hasName && name.Length > 0)
+                    {
+                        entry = new FileListEntry(name, size);
+                        hasEntry = true;
+                    }
+
+                    return true;
+                }
+
+                if (src[pos] == ',')
+                {
+                    pos++;
+                    continue;
+                }
+
+                if (!TryReadJsonString(src, ref pos, out string key))
+                {
+                    return false;
+                }
+
+                SkipWhitespace(src, ref pos);
+                if (pos >= src.Length || src[pos] != ':')
+                {
+                    return false;
+                }
+
+                pos++; // consume ':'
+                SkipWhitespace(src, ref pos);
+                if (pos >= src.Length)
+                {
+                    return false;
+                }
+
+                if (string.Equals(key, "name", StringComparison.OrdinalIgnoreCase) && src[pos] == '"')
+                {
+                    if (!TryReadJsonString(src, ref pos, out string parsedName))
+                    {
+                        return false;
+                    }
+
+                    name = parsedName;
+                    hasName = true;
+                }
+                else if (string.Equals(key, "size", StringComparison.OrdinalIgnoreCase))
+                {
+                    int numStart = pos;
+                    while (pos < src.Length && src[pos] >= '0' && src[pos] <= '9')
+                    {
+                        pos++;
+                    }
+
+                    if (pos > numStart &&
+                        long.TryParse(src.Substring(numStart, pos - numStart), NumberStyles.None, CultureInfo.InvariantCulture, out long parsedSize))
+                    {
+                        size = parsedSize;
+                    }
+                    else
+                    {
+                        SkipJsonValue(src, ref pos);
+                    }
+                }
+                else
+                {
+                    int valStart = pos;
+                    SkipJsonValue(src, ref pos);
+                    if (pos <= valStart)
+                    {
+                        return false;
+                    }
+                }
+
+                if (pos <= prevPos)
+                {
+                    return false;
+                }
+            }
+
+            return false;
         }
 
         private static ParsedCommand Error(string rawInput, string message)

@@ -80,7 +80,7 @@
 
 ### M7: Career Tiers, CommNet, Power Draw, Aero Steering, Lifecycle Hardening & Cross-Platform
 - **Deliverables:**
-  - Tiered `ModuleKFSWCore` Career parts (Tier 1/2/3 Flash 512 KiB / 2 MiB / 8 MiB, `fuelPerTick`, `COOKED_STEERING` at Tier 1, `CUSTOM_GUI` ungated, `capabilities` bitmask enforced at load-time & runtime, plus `UnlockAllCapabilities` difficulty toggle that unlocks capability gating only).
+  - Tiered `ModuleKFSWCore` Career parts (Tier 1/2/3 Flash 512 KiB / 2 MiB / 8 MiB, `cyclesPerTick`, `COOKED_STEERING` at Tier 1, `CUSTOM_GUI` ungated, `capabilities` bitmask enforced at load-time & runtime, plus `UnlockAllCapabilities` difficulty toggle that unlocks capability gating only).
   - Career building-unlock guards (`vessel.patchedConicSolver != null` and `GameVariables.Instance.UnlockedFlightPlanning`).
   - `ModuleKFSWCore` ElectricCharge draw (`0 EC/s` when `IDLE`) & brownout/recovery behavior.
   - CommNet signal/blackout enforcement for `Archive` & radio IPC.

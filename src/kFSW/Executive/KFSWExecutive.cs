@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using kFSW.Config;
 using kFSW.Core;
+using kFSW.Flight;
 using kFSW.Parts;
 using kFSW.UI;
 using KSP.UI.Screens;
@@ -34,10 +35,12 @@ namespace kFSW.Executive
         public string EngineLoadError { get; private set; } = string.Empty;
         public ModuleKFSWCore? SelectedCore { get; private set; }
         public IReadOnlyList<ModuleKFSWCore> Cores => _cores;
+        public IpcRouter IpcRouter { get; } = new IpcRouter();
 
         private readonly List<ModuleKFSWCore> _cores = new List<ModuleKFSWCore>();
         private readonly HashSet<ModuleKFSWCore> _faultedCores = new HashSet<ModuleKFSWCore>();
         private readonly Dictionary<ModuleKFSWCore, Vessel?> _coreLastVessel = new Dictionary<ModuleKFSWCore, Vessel?>();
+        private readonly Dictionary<ModuleKFSWCore, ulong> _registeredIpcIds = new Dictionary<ModuleKFSWCore, ulong>();
         private readonly Dictionary<ModuleKFSWCore, string> _lastKnownPath = new Dictionary<ModuleKFSWCore, string>();
         private readonly Dictionary<ModuleKFSWCore, DateTime> _lastKnownWriteUtc = new Dictionary<ModuleKFSWCore, DateTime>();
         private readonly Dictionary<ModuleKFSWCore, float> _pendingReloadTime = new Dictionary<ModuleKFSWCore, float>();
@@ -90,6 +93,11 @@ namespace kFSW.Executive
             GameEvents.onShowUI.Add(OnShowUI);
             GameEvents.onGameSceneLoadRequested.Add(OnSceneLoadRequested);
             GameEvents.onVesselChange.Add(OnVesselChange);
+            GameEvents.onVesselCreate.Add(OnVesselTopologyEvent);
+            GameEvents.onVesselWasModified.Add(OnVesselTopologyEvent);
+            GameEvents.onStageSeparation.Add(OnStageSeparateOrUndock);
+            GameEvents.onUndock.Add(OnStageSeparateOrUndock);
+            GameEvents.onPartCouple.Add(OnPartCouple);
         }
 
         private void Start()
@@ -142,6 +150,11 @@ namespace kFSW.Executive
             GameEvents.onShowUI.Remove(OnShowUI);
             GameEvents.onGameSceneLoadRequested.Remove(OnSceneLoadRequested);
             GameEvents.onVesselChange.Remove(OnVesselChange);
+            GameEvents.onVesselCreate.Remove(OnVesselTopologyEvent);
+            GameEvents.onVesselWasModified.Remove(OnVesselTopologyEvent);
+            GameEvents.onStageSeparation.Remove(OnStageSeparateOrUndock);
+            GameEvents.onUndock.Remove(OnStageSeparateOrUndock);
+            GameEvents.onPartCouple.Remove(OnPartCouple);
 
             RemoveToolbarButton();
 
@@ -170,6 +183,8 @@ namespace kFSW.Executive
             _cores.Clear();
             _faultedCores.Clear();
             _coreLastVessel.Clear();
+            _registeredIpcIds.Clear();
+            IpcRouter.Clear();
             _lastKnownPath.Clear();
             _lastKnownWriteUtc.Clear();
             _pendingReloadTime.Clear();
@@ -195,6 +210,7 @@ namespace kFSW.Executive
             }
 
             _coreLastVessel[core] = core.CurrentVessel;
+            SyncCoreRegistration(core);
 
             if (core.IsFaultedOrBrownout)
             {
@@ -222,6 +238,16 @@ namespace kFSW.Executive
             _cores.Remove(core);
             _faultedCores.Remove(core);
             _coreLastVessel.Remove(core);
+            if (_registeredIpcIds.TryGetValue(core, out ulong registeredIpcId))
+            {
+                IpcRouter.UnregisterCore(registeredIpcId);
+                _registeredIpcIds.Remove(core);
+            }
+            else
+            {
+                IpcRouter.UnregisterCore(core.IpcCoreId);
+            }
+
             _lastKnownPath.Remove(core);
             _lastKnownWriteUtc.Remove(core);
             _pendingReloadTime.Remove(core);
@@ -242,11 +268,42 @@ namespace kFSW.Executive
             if (core != null)
             {
                 _coreLastVessel[core] = newVessel;
+                SyncCoreRegistration(core);
             }
 
             RecomputeControlAuthority(oldVessel);
             RecomputeControlAuthority(newVessel);
             EnsureValidSelection();
+        }
+
+        public void SyncCoreRegistration(ModuleKFSWCore core)
+        {
+            if (core == null)
+            {
+                return;
+            }
+
+            ulong ipcId = core.IpcCoreId;
+            Guid vesselId = core.CurrentVessel != null ? core.CurrentVessel.id : Guid.Empty;
+
+            if (_registeredIpcIds.TryGetValue(core, out ulong existingId))
+            {
+                if (existingId != ipcId)
+                {
+                    IpcRouter.UnregisterCore(existingId);
+                    IpcRouter.RegisterCore(ipcId, vesselId, core.CpuTag, core.CoreEnabled);
+                    _registeredIpcIds[core] = ipcId;
+                }
+                else
+                {
+                    IpcRouter.UpdateCore(ipcId, vesselId, core.CpuTag, core.CoreEnabled);
+                }
+            }
+            else
+            {
+                IpcRouter.RegisterCore(ipcId, vesselId, core.CpuTag, core.CoreEnabled);
+                _registeredIpcIds[core] = ipcId;
+            }
         }
 
         public void RecomputeControlAuthority(Vessel? vessel)
@@ -289,11 +346,11 @@ namespace kFSW.Executive
 
                 uint flightId = core.PartFlightId;
                 int tier;
-                if (flightId == refId)
+                if (flightId != 0u && flightId == refId)
                 {
                     tier = 0;
                 }
-                else if (flightId == rootId)
+                else if (flightId != 0u && flightId == rootId)
                 {
                     tier = 1;
                 }
@@ -533,8 +590,24 @@ namespace kFSW.Executive
                     ExecuteTlm(core);
                     break;
 
+                case CommandKind.Ls:
+                    ExecuteLs(core, parsed.Argument);
+                    break;
+
+                case CommandKind.Cat:
+                    ExecuteCat(core, parsed);
+                    break;
+
+                case CommandKind.Rm:
+                    ExecuteRm(core, parsed.Argument);
+                    break;
+
                 case CommandKind.Archive:
                     ExecuteArchive(core, parsed.Argument);
+                    break;
+
+                case CommandKind.Tag:
+                    ExecuteTag(core, parsed);
                     break;
 
                 case CommandKind.Help:
@@ -742,6 +815,135 @@ namespace kFSW.Executive
                 $"EC={tlm.ElectricCharge:F1}/{tlm.ElectricChargeMax:F1} | STAGE={tlm.CurrentStage} | SIT={sit}"));
         }
 
+        private static void ExecuteLs(ModuleKFSWCore core, string volume)
+        {
+            if (string.Equals(volume, "archive", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!StorageAndIpcService.TryListArchiveForTerminal(
+                    out string archiveDir,
+                    out IReadOnlyList<StorageAndIpcService.ArchiveEntry> archiveEntries,
+                    out string error))
+                {
+                    core.Log(LogLevel.Error, error);
+                    return;
+                }
+
+                core.Log(LogLevel.Host, FormattableString.Invariant($"Archive: {archiveDir} ({archiveEntries.Count} file(s))"));
+                if (archiveEntries.Count == 0)
+                {
+                    core.Log(LogLevel.Host, "  (empty)");
+                    return;
+                }
+
+                for (int i = 0; i < archiveEntries.Count; i++)
+                {
+                    StorageAndIpcService.ArchiveEntry entry = archiveEntries[i];
+                    core.Log(LogLevel.Host, FormattableString.Invariant($"  {entry.Name} ({entry.Size} B)"));
+                }
+
+                return;
+            }
+
+            List<FileListEntry> flashEntries = CommandProcessor.ParseFileListJson(core.Flash.ListJson());
+            int used = core.Flash.UsedBytes;
+            int quota = core.Flash.QuotaBytes;
+            string quotaText = quota % 1024 == 0
+                ? FormattableString.Invariant($"{quota / 1024} KiB")
+                : FormattableString.Invariant($"{quota} B");
+
+            core.Log(LogLevel.Host, FormattableString.Invariant($"Flash: {flashEntries.Count} file(s), {used} B / {quotaText}"));
+            if (flashEntries.Count == 0)
+            {
+                core.Log(LogLevel.Host, "  (empty)");
+                return;
+            }
+
+            for (int i = 0; i < flashEntries.Count; i++)
+            {
+                FileListEntry entry = flashEntries[i];
+                core.Log(LogLevel.Host, FormattableString.Invariant($"  {entry.Name} ({entry.Size} B)"));
+            }
+        }
+
+        private static void ExecuteCat(ModuleKFSWCore core, ParsedCommand parsed)
+        {
+            byte[] data;
+            if (parsed.FlagArchive)
+            {
+                if (!StorageAndIpcService.TryReadArchiveForTerminal(parsed.Argument, out data, out string error))
+                {
+                    core.Log(LogLevel.Error, error);
+                    return;
+                }
+            }
+            else
+            {
+                AbiError err = core.Flash.Read(parsed.Argument, out data);
+                if (err == AbiError.NotFound)
+                {
+                    core.Log(LogLevel.Error, $"File not found on Flash: {parsed.Argument}");
+                    return;
+                }
+
+                if (err == AbiError.InvalidArg)
+                {
+                    core.Log(LogLevel.Error, $"Invalid path: {parsed.Argument}");
+                    return;
+                }
+
+                if (err != AbiError.Ok)
+                {
+                    core.Log(LogLevel.Error, $"Failed to read '{parsed.Argument}' ({err}).");
+                    return;
+                }
+            }
+
+            string formatted = CommandProcessor.FormatCatOutput(parsed.Argument, data, out bool isBinary, out bool isEmpty);
+            if (isBinary)
+            {
+                core.Log(LogLevel.Host, formatted);
+                return;
+            }
+
+            if (isEmpty)
+            {
+                core.Log(LogLevel.Host, "(empty file, 0 B)");
+                return;
+            }
+
+            if (formatted.EndsWith("\n", StringComparison.Ordinal))
+            {
+                formatted = formatted.Substring(0, formatted.Length - 1);
+            }
+
+            string[] lines = formatted.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                core.Log(LogLevel.Host, lines[i]);
+            }
+        }
+
+        private static void ExecuteRm(ModuleKFSWCore core, string path)
+        {
+            AbiError err = core.Flash.Delete(path);
+            switch (err)
+            {
+                case AbiError.Ok:
+                    string displayPath = FlashVolume.TryNormalizePath(path, out string normalized) ? normalized : path;
+                    core.Log(LogLevel.Host, $"Deleted '{displayPath}' from Flash.");
+                    break;
+                case AbiError.NotFound:
+                    core.Log(LogLevel.Error, $"File not found: {path}");
+                    break;
+                case AbiError.InvalidArg:
+                    core.Log(LogLevel.Error, $"Invalid path: {path}");
+                    break;
+                default:
+                    core.Log(LogLevel.Error, $"Failed to delete '{path}' ({err}).");
+                    break;
+            }
+        }
+
         private static void ExecuteArchive(ModuleKFSWCore core, string argument)
         {
             if (string.IsNullOrEmpty(argument))
@@ -780,6 +982,25 @@ namespace kFSW.Executive
             {
                 core.Log(LogLevel.Error, error);
             }
+        }
+
+        private static void ExecuteTag(ModuleKFSWCore core, ParsedCommand parsed)
+        {
+            if (!parsed.HasArgument)
+            {
+                string current = string.IsNullOrEmpty(core.CpuTag) ? "(untagged)" : core.CpuTag;
+                core.Log(LogLevel.Host, "CPU tag: " + current);
+                return;
+            }
+
+            if (!core.TrySetCpuTag(parsed.Argument, out string error))
+            {
+                core.Log(LogLevel.Error, error);
+                return;
+            }
+
+            string updated = string.IsNullOrEmpty(core.CpuTag) ? "(untagged)" : core.CpuTag;
+            core.Log(LogLevel.Host, "CPU tag set to: " + updated);
         }
 
         private static void ExecuteHelp(ModuleKFSWCore core, string topic)
@@ -963,7 +1184,8 @@ namespace kFSW.Executive
 
         private void OnVesselChange(Vessel vessel)
         {
-            PruneDeadCores();
+            HandleTopologyChanged(vessel);
+
             SelectedCore = null;
             for (int i = 0; i < _cores.Count; i++)
             {
@@ -974,7 +1196,72 @@ namespace kFSW.Executive
                 }
             }
 
-            RecomputeControlAuthorityInternal(vessel);
+            EnsureValidSelection();
+        }
+
+        private void OnVesselTopologyEvent(Vessel vessel)
+        {
+            HandleTopologyChanged(vessel);
+        }
+
+        private void OnStageSeparateOrUndock(EventReport report)
+        {
+            Vessel? originVessel = report != null && report.origin != null ? report.origin.vessel : null;
+            HandleTopologyChanged(originVessel);
+        }
+
+        private void OnPartCouple(GameEvents.FromToAction<Part, Part> data)
+        {
+            Vessel? toVessel = data.to != null ? data.to.vessel : null;
+            Vessel? fromVessel = data.from != null ? data.from.vessel : null;
+            HandleTopologyChanged(toVessel ?? fromVessel);
+        }
+
+        private void HandleTopologyChanged(Vessel? hintVessel)
+        {
+            PruneDeadCores();
+
+            HashSet<Vessel> affectedVessels = new HashSet<Vessel>();
+            if (hintVessel != null)
+            {
+                affectedVessels.Add(hintVessel);
+            }
+
+            ModuleKFSWCore[] coresSnapshot = _cores.ToArray();
+            for (int i = 0; i < coresSnapshot.Length; i++)
+            {
+                ModuleKFSWCore core = coresSnapshot[i];
+                if (core == null)
+                {
+                    continue;
+                }
+
+                core.SyncVesselBinding();
+
+                Vessel? currentVessel = core.CurrentVessel;
+                if (_coreLastVessel.TryGetValue(core, out Vessel? prevVessel) && prevVessel != currentVessel)
+                {
+                    _coreLastVessel[core] = currentVessel;
+                    if (prevVessel != null)
+                    {
+                        affectedVessels.Add(prevVessel);
+                    }
+                }
+
+                if (currentVessel != null && (hintVessel == null || currentVessel == hintVessel || prevVessel != currentVessel))
+                {
+                    affectedVessels.Add(currentVessel);
+                }
+
+                SyncCoreRegistration(core);
+            }
+
+            foreach (Vessel vessel in affectedVessels)
+            {
+                RecomputeControlAuthorityInternal(vessel);
+            }
+
+            EnsureValidSelection();
         }
 
         private void RefreshToolbarIcon()
@@ -1020,6 +1307,12 @@ namespace kFSW.Executive
                         if (_faultedCores.Remove(core))
                         {
                             faultRemoved = true;
+                        }
+
+                        if (_registeredIpcIds.TryGetValue(core, out ulong deadIpcId))
+                        {
+                            IpcRouter.UnregisterCore(deadIpcId);
+                            _registeredIpcIds.Remove(core);
                         }
 
                         _lastKnownPath.Remove(core);

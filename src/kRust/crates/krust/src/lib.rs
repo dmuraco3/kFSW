@@ -5,8 +5,10 @@ extern crate alloc;
 
 pub mod app;
 pub mod context;
+pub mod fs_ipc;
 pub mod handles;
 pub mod math;
+pub mod task;
 pub mod types;
 pub mod world;
 
@@ -37,8 +39,15 @@ pub use krust_sys::{
 
 pub use crate::app::{AbortAction, CommandHandler, FlightSoftware};
 pub use crate::context::{FlightContext, HudMessage, LogEntry, LogLevel, MockFlightContext};
+#[cfg(feature = "json")]
+pub use crate::fs_ipc::FsEntry;
+pub use crate::fs_ipc::{Fs, Ipc, IpcMessage, Volume};
 pub use crate::handles::{Body, ManeuverNode, Part, PartModule, Target, VecDraw, Vessel};
 pub use crate::math::{PidController, Quatd, Vec3d};
+pub use crate::task::{
+    join2, sleep_met, sleep_ut, wait_for_duration, wait_until, with_cmd, with_tlm, yield_now,
+    Either, Executor, Select2, TaskHandle,
+};
 pub use crate::types::{ControlCommand, TelemetryFrame};
 pub use crate::world::{
     BodiesApi, BurnVector, DockingPortFacing, MockBody, MockManeuverNode, MockPart,
@@ -51,8 +60,15 @@ pub use crate::world::{
 pub mod prelude {
     pub use crate::app::{AbortAction, CommandHandler, FlightSoftware};
     pub use crate::context::{FlightContext, HudMessage, LogEntry, LogLevel, MockFlightContext};
+    #[cfg(feature = "json")]
+    pub use crate::fs_ipc::FsEntry;
+    pub use crate::fs_ipc::{Fs, Ipc, IpcMessage, Volume};
     pub use crate::handles::{Body, ManeuverNode, Part, PartModule, Target, VecDraw, Vessel};
     pub use crate::math::{PidController, Quatd, Vec3d};
+    pub use crate::task::{
+        join, join2, select, sleep_met, sleep_ut, wait_for_duration, wait_until, with_cmd,
+        with_tlm, yield_now, Either, Executor, TaskHandle,
+    };
     pub use crate::types::{ControlCommand, TelemetryFrame};
     pub use crate::world::{
         BurnVector, DockingPortFacing, OrbitState, ResourceScope, ResourceTotals, VecDrawFrame,
