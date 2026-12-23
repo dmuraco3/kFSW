@@ -9,7 +9,7 @@ using kWASM.Abstractions;
 namespace kFSW.Flight
 {
     /// <summary>
-    /// Milestone 2 host import dispatcher handling logging, HUD messages, and flight-strip status text.
+    /// Host import dispatcher handling M2 logging/HUD/status and M5 world/orbit/part/visual services.
     /// Pre-allocates a reusable linear-memory read buffer to avoid per-call byte[] allocations.
     /// </summary>
     public sealed class KFSWHostDispatcher : IKwasmHostDispatcher
@@ -19,11 +19,75 @@ namespace kFSW.Flight
         private const int MaxStatusChars = 160;
 
         private readonly ModuleKFSWCore _core;
+        private readonly HandleTable _handles;
+        private readonly PartWorldService _parts;
+        private readonly OrbitWorldService _orbits;
+        private readonly TargetAndVisualService _visuals;
         private readonly byte[] _scratch = new byte[ScratchCapacity];
 
         public KFSWHostDispatcher(ModuleKFSWCore core)
         {
             _core = core ?? throw new ArgumentNullException(nameof(core));
+            _handles = new HandleTable();
+            _parts = new PartWorldService(_core, _handles);
+            _orbits = new OrbitWorldService(_core, _handles);
+            _visuals = new TargetAndVisualService(_core, _handles);
+            _handles.SetReleaseCallback(_visuals.OnHandleReleased);
+            _handles.SetValidityCallback(IsHandleTargetAlive);
+        }
+
+        public HandleTable Handles => _handles;
+
+        public void LateUpdate() => _visuals.LateUpdate();
+
+        public void InvalidateVesselScopedHandles() => _handles.InvalidateVesselScoped();
+
+        public void ClearHandlesAndVisuals()
+        {
+            try
+            {
+                _handles.Clear();
+            }
+            finally
+            {
+                _visuals.DisposeAllVecDraws();
+            }
+        }
+
+        private bool IsHandleTargetAlive(HandleKind kind, object target)
+        {
+            if (target == null || (target is UnityEngine.Object uo && uo == null))
+            {
+                return false;
+            }
+
+            switch (kind)
+            {
+                case HandleKind.Part:
+                    return target is Part p && p != null && p.gameObject != null && p.vessel != null && p.vessel.loaded;
+
+                case HandleKind.PartModule:
+                    return target is PartModule m && m != null && m.part != null && m.part.gameObject != null && m.part.vessel != null && m.part.vessel.loaded;
+
+                case HandleKind.Body:
+                    return target is CelestialBody b && b != null;
+
+                case HandleKind.Vessel:
+                    return target is Vessel v && v != null;
+
+                case HandleKind.ManeuverNode:
+                    return target is ManeuverNode n
+                        && _core.CurrentVessel != null
+                        && _core.CurrentVessel.patchedConicSolver != null
+                        && _core.CurrentVessel.patchedConicSolver.maneuverNodes != null
+                        && _core.CurrentVessel.patchedConicSolver.maneuverNodes.Contains(n);
+
+                case HandleKind.VecDraw:
+                    return target != null;
+
+                default:
+                    return false;
+            }
         }
 
         public long Dispatch(KwasmImportId importId, IKwasmCallerMemory memory, ref KwasmCallArgs args)
@@ -35,6 +99,7 @@ namespace kFSW.Flight
 
             switch (importId)
             {
+                // M2 Logging, HUD & Status
                 case KwasmImportId.HostLog:
                     return HandleLog(memory, ref args);
 
@@ -43,6 +108,127 @@ namespace kFSW.Flight
 
                 case KwasmImportId.HostSetStatus:
                     return HandleSetStatus(memory, ref args);
+
+                // M5 Handle Lifecycle
+                case KwasmImportId.HostHandleRelease:
+                    return args.Count < 1
+                        ? (long)AbiError.InvalidArg
+                        : (_handles.Release(args.GetU64(0)) ? (long)AbiError.Ok : (long)AbiError.InvalidHandle);
+
+                case KwasmImportId.HostHandleIsValid:
+                    return args.Count >= 1 && _handles.IsValid(args.GetU64(0)) ? 1L : 0L;
+
+                // M5 Parts, Dynamic PartModule Reflection, Resources & Vessel Bounds
+                case KwasmImportId.HostPartList:
+                    return _parts.HandlePartList(memory, ref args);
+
+                case KwasmImportId.HostPartFindByTag:
+                    return _parts.HandlePartFindByTag(memory, ref args);
+
+                case KwasmImportId.HostPartGetInfo:
+                    return _parts.HandlePartGetInfo(memory, ref args);
+
+                case KwasmImportId.HostPartMakeReference:
+                    return _parts.HandlePartMakeReference(memory, ref args);
+
+                case KwasmImportId.HostPartGetModule:
+                    return _parts.HandlePartGetModule(memory, ref args);
+
+                case KwasmImportId.HostModuleGetFieldF64:
+                    return _parts.HandleModuleGetFieldF64(memory, ref args);
+
+                case KwasmImportId.HostModuleSetFieldF64:
+                    return _parts.HandleModuleSetFieldF64(memory, ref args);
+
+                case KwasmImportId.HostModuleGetFieldStr:
+                    return _parts.HandleModuleGetFieldStr(memory, ref args);
+
+                case KwasmImportId.HostModuleDoEvent:
+                    return _parts.HandleModuleDoEvent(memory, ref args);
+
+                case KwasmImportId.HostModuleDoAction:
+                    return _parts.HandleModuleDoAction(memory, ref args);
+
+                case KwasmImportId.HostResourceQuery:
+                    return _parts.HandleResourceQuery(memory, ref args);
+
+                case KwasmImportId.HostVesselGetBounds:
+                    return _parts.HandleVesselGetBounds(memory, ref args);
+
+                // M5 Bodies, Terrain, Orbits, Conic Patches, Maneuver Nodes & Timewarp
+                case KwasmImportId.HostBodyCurrent:
+                    return _orbits.HandleBodyCurrent(memory, ref args);
+
+                case KwasmImportId.HostBodyFind:
+                    return _orbits.HandleBodyFind(memory, ref args);
+
+                case KwasmImportId.HostBodyGetInfo:
+                    return _orbits.HandleBodyGetInfo(memory, ref args);
+
+                case KwasmImportId.HostBodyTerrainAltitude:
+                    return _orbits.HandleBodyTerrainAltitude(memory, ref args);
+
+                case KwasmImportId.HostOrbitPredictPosVel:
+                    return _orbits.HandleOrbitPredictPosVel(memory, ref args);
+
+                case KwasmImportId.HostOrbitGetPatchCount:
+                    return _orbits.HandleOrbitGetPatchCount(memory, ref args);
+
+                case KwasmImportId.HostOrbitGetPatchInfo:
+                    return _orbits.HandleOrbitGetPatchInfo(memory, ref args);
+
+                case KwasmImportId.HostNodeCreate:
+                    return _orbits.HandleNodeCreate(memory, ref args);
+
+                case KwasmImportId.HostNodeUpdate:
+                    return _orbits.HandleNodeUpdate(memory, ref args);
+
+                case KwasmImportId.HostNodeRemove:
+                    return _orbits.HandleNodeRemove(memory, ref args);
+
+                case KwasmImportId.HostNodeGetNext:
+                    return _orbits.HandleNodeGetNext(memory, ref args);
+
+                case KwasmImportId.HostNodeGetBurnVector:
+                    return _orbits.HandleNodeGetBurnVector(memory, ref args);
+
+                case KwasmImportId.HostWarpSetRate:
+                    return _orbits.HandleWarpSetRate(memory, ref args);
+
+                case KwasmImportId.HostWarpTo:
+                    return _orbits.HandleWarpTo(memory, ref args);
+
+                case KwasmImportId.HostWarpCancel:
+                    return _orbits.HandleWarpCancel(memory, ref args);
+
+                case KwasmImportId.HostWarpGetStatus:
+                    return _orbits.HandleWarpGetStatus(memory, ref args);
+
+                // M5 Targets, Nearby Vessels & Docking Ports
+                case KwasmImportId.HostTargetCurrent:
+                    return _visuals.HandleTargetCurrent(memory, ref args);
+
+                case KwasmImportId.HostTargetSet:
+                    return _visuals.HandleTargetSet(memory, ref args);
+
+                case KwasmImportId.HostTargetClear:
+                    return _visuals.HandleTargetClear(memory, ref args);
+
+                case KwasmImportId.HostVesselList:
+                    return _visuals.HandleVesselList(memory, ref args);
+
+                case KwasmImportId.HostDockingPortGetFacing:
+                    return _visuals.HandleDockingPortGetFacing(memory, ref args);
+
+                // M5 3D Vector Drawing
+                case KwasmImportId.HostVecdrawCreate:
+                    return _visuals.HandleVecdrawCreate(memory, ref args);
+
+                case KwasmImportId.HostVecdrawUpdate:
+                    return _visuals.HandleVecdrawUpdate(memory, ref args);
+
+                case KwasmImportId.HostVecdrawDestroy:
+                    return _visuals.HandleVecdrawDestroy(memory, ref args);
 
                 default:
                     return (long)AbiError.Unsupported;

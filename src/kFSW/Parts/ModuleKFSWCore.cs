@@ -487,9 +487,7 @@ namespace kFSW.Parts
 
             if (vessel != null && vessel != _boundVessel)
             {
-                Vessel? oldVessel = _boundVessel;
-                BindVessel(vessel);
-                KFSWExecutive.Instance?.OnCoreVesselChanged(this, oldVessel, vessel);
+                HandleBoundVesselTransition();
             }
 
             if (coreEnabled != _lastCoreEnabled)
@@ -497,11 +495,28 @@ namespace kFSW.Parts
                 HandleCoreEnabledChanged();
             }
 
-            // Drain non-guest actions when physics ticking is paused or vessel is packed/unloaded.
-            if (Time.timeScale == 0f || vessel == null || !vessel.loaded || vessel.packed)
+            // FixedUpdate skips draining when paused, unloaded, or packed (on-rails timewarp).
+            // Drain pending actions in Update in those cases, allowing guest commands while loaded & packed.
+            bool vesselLoaded = vessel != null && vessel.loaded;
+            bool vesselPacked = vessel != null && vessel.packed;
+            bool isPaused = Time.timeScale == 0f || FlightDriver.Pause;
+            if (CommandProcessor.ShouldDrainInUpdate(vesselLoaded, vesselPacked, isPaused))
             {
-                DrainPendingActions(allowGuestCalls: false);
+                bool allowGuestCalls = coreEnabled
+                    && State != VmState.Brownout
+                    && CommandProcessor.ShouldDrainGuestCommandsInUpdate(vesselLoaded, vesselPacked, isPaused);
+                DrainPendingActions(allowGuestCalls);
             }
+        }
+
+        private void LateUpdate()
+        {
+            if (_cleanedUp || !HighLogic.LoadedSceneIsFlight)
+            {
+                return;
+            }
+
+            _dispatcher?.LateUpdate();
         }
 
         private void FixedUpdate()
@@ -520,9 +535,7 @@ namespace kFSW.Parts
 
             if (vessel != _boundVessel)
             {
-                Vessel? oldVessel = _boundVessel;
-                BindVessel(vessel);
-                KFSWExecutive.Instance?.OnCoreVesselChanged(this, oldVessel, vessel);
+                HandleBoundVesselTransition();
             }
 
             if (!vessel.loaded)
@@ -1004,6 +1017,7 @@ namespace kFSW.Parts
 
             IKwasmModule? newModule = null;
             IKwasmInstance? newInstance = null;
+            KFSWHostDispatcher? stagedDispatcher = null;
             string? savedStatusLine = null;
             try
             {
@@ -1068,10 +1082,10 @@ namespace kFSW.Parts
                 DateTime writeUtc = File.GetLastWriteTimeUtc(fullPath);
 
                 EnsureBuffers();
-                _dispatcher ??= new KFSWHostDispatcher(this);
+                stagedDispatcher = new KFSWHostDispatcher(this);
 
                 newModule = engine.CompileModule(wasmBytes);
-                newInstance = engine.Instantiate(newModule, _dispatcher, KwasmAbiConstants.DefaultMaxMemoryBytes);
+                newInstance = engine.Instantiate(newModule, stagedDispatcher, KwasmAbiConstants.DefaultMaxMemoryBytes);
 
                 VmState priorState = State;
                 bool hadExistingInstance = _instance != null;
@@ -1178,6 +1192,8 @@ namespace kFSW.Parts
                         string err = string.IsNullOrEmpty(newInstance.LastError)
                             ? "kfsw_init failed: " + initStatus
                             : "kfsw_init failed (" + initStatus + "): " + newInstance.LastError;
+                        stagedDispatcher.ClearHandlesAndVisuals();
+                        stagedDispatcher = null;
                         DisposeInstance(ref newInstance);
                         DisposeModule(ref newModule);
                         HandleLoadFailure(err);
@@ -1198,13 +1214,17 @@ namespace kFSW.Parts
 
                 IKwasmInstance? oldInstance = _instance;
                 IKwasmModule? oldModule = _module;
+                KFSWHostDispatcher? oldDispatcher = _dispatcher;
                 _instance = newInstance;
                 _module = newModule;
+                _dispatcher = stagedDispatcher;
                 newInstance = null;
                 newModule = null;
+                stagedDispatcher = null;
 
                 DisposeInstance(ref oldInstance);
                 DisposeModule(ref oldModule);
+                oldDispatcher?.ClearHandlesAndVisuals();
 
                 programPath = fullPath;
                 programSha256 = sha256;
@@ -1263,6 +1283,8 @@ namespace kFSW.Parts
                     _statusLine = savedStatusLine;
                 }
 
+                stagedDispatcher?.ClearHandlesAndVisuals();
+                stagedDispatcher = null;
                 DisposeInstance(ref newInstance);
                 DisposeModule(ref newModule);
                 HandleLoadFailure("Load failed: " + ex.Message);
@@ -1323,6 +1345,7 @@ namespace kFSW.Parts
             _injector.Release(_boundVessel, true);
             DisposeInstance(ref _instance);
             DisposeModule(ref _module);
+            _dispatcher?.ClearHandlesAndVisuals();
 
             _commandManifestJson = string.Empty;
             _statusLine = string.Empty;
@@ -1518,6 +1541,7 @@ namespace kFSW.Parts
             _lastFaultKind = kind;
             _lastError = message ?? string.Empty;
             _injector.Release(_boundVessel, true);
+            _dispatcher?.ClearHandlesAndVisuals();
             LogBuffer.Add(LogLevel.Error, _lastError, CurrentMet);
             KFSWExecutive.Instance?.NotifyFault(this, kind, _lastError);
         }
@@ -1603,6 +1627,23 @@ namespace kFSW.Parts
             }
         }
 
+        private void HandleBoundVesselTransition()
+        {
+            if (vessel == null)
+            {
+                return;
+            }
+
+            Vessel? oldVessel = _boundVessel;
+            BindVessel(vessel);
+            if (oldVessel != null)
+            {
+                _dispatcher?.InvalidateVesselScopedHandles();
+            }
+
+            KFSWExecutive.Instance?.OnCoreVesselChanged(this, oldVessel, vessel);
+        }
+
         private void OnPartCouple(GameEvents.FromToAction<Part, Part> data)
         {
             if (_cleanedUp || vessel == null)
@@ -1610,7 +1651,16 @@ namespace kFSW.Parts
                 return;
             }
 
-            Vessel? affected = data.to != null ? data.to.vessel : vessel;
+            Vessel? toVessel = data.to != null ? data.to.vessel : null;
+            Vessel? fromVessel = data.from != null ? data.from.vessel : null;
+            bool involvesThisCore = (toVessel != null && (toVessel == vessel || toVessel == _boundVessel))
+                || (fromVessel != null && (fromVessel == vessel || fromVessel == _boundVessel));
+            if (involvesThisCore)
+            {
+                _dispatcher?.InvalidateVesselScopedHandles();
+            }
+
+            Vessel? affected = data.to != null ? toVessel : vessel;
             HandleVesselTopologyChanged(affected);
         }
 
@@ -1643,9 +1693,7 @@ namespace kFSW.Parts
 
             if (vessel != _boundVessel)
             {
-                Vessel? oldVessel = _boundVessel;
-                BindVessel(vessel);
-                KFSWExecutive.Instance?.OnCoreVesselChanged(this, oldVessel, vessel);
+                HandleBoundVesselTransition();
             }
             else if (affectedVessel == vessel)
             {
@@ -1699,6 +1747,7 @@ namespace kFSW.Parts
 
             DisposeInstance(ref _instance);
             DisposeModule(ref _module);
+            _dispatcher?.ClearHandlesAndVisuals();
             _commandManifestJson = string.Empty;
         }
 

@@ -207,7 +207,9 @@ namespace kFSW.Flight
             {
                 frame.BodyMu = TelemetryMath.SafeDouble(mainBody.gravParameter);
                 frame.BodyRadius = TelemetryMath.SafeDouble(mainBody.Radius);
-                frame.MainBodyId = mainBody.flightGlobalsIndex;
+                frame.MainBodyId = FlightGlobals.Bodies != null
+                    ? FlightGlobals.Bodies.IndexOf(mainBody)
+                    : mainBody.flightGlobalsIndex;
                 frame.BodyRotAngle = TelemetryMath.DegreesToRadians(mainBody.directRotAngle);
             }
 

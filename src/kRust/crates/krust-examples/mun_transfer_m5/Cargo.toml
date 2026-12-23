@@ -1,0 +1,17 @@
+[package]
+name = "mun-transfer-m5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Autonomous Kerbin-to-Mun Hohmann transfer and capture autopilot using M5 World APIs"
+
+[lib]
+name = "mun_transfer_m5"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+krust.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

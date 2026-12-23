@@ -205,25 +205,28 @@ pub(crate) fn wasm_log_stack_only(level: u32, msg: impl Display) {
 }
 
 #[derive(Default)]
-struct MockState {
+pub(crate) struct MockState {
     logs: Vec<LogEntry>,
     hud_messages: Vec<HudMessage>,
     status: Option<String>,
     cycles_remaining: u64,
+    pub(crate) world: crate::world::MockWorld,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) tracker: crate::handles::MockHandleTracker,
 }
 
-enum ContextBackend {
+pub(crate) enum ContextBackend {
     #[cfg(target_arch = "wasm32")]
     Wasm,
     Mock(MockState),
 }
 
-/// Owned facade providing access to host logging, HUD, status strip, and cycle budget.
+/// Owned facade providing access to host logging, HUD, status strip, cycle budget, and M5 world APIs.
 ///
 /// On `wasm32-unknown-unknown`, [`FlightContext::new_wasm`] dispatches straight to `krust_sys`
 /// host imports with zero heap allocation for messages that fit in the stack buffer.
 pub struct FlightContext {
-    backend: ContextBackend,
+    pub(crate) backend: ContextBackend,
 }
 
 impl FlightContext {
@@ -416,6 +419,47 @@ impl MockFlightContext {
     #[inline]
     pub fn set_cycles_remaining(&mut self, cycles: u64) {
         self.mock_state_mut().cycles_remaining = cycles;
+    }
+
+    #[inline]
+    pub fn mock_world(&self) -> &crate::world::MockWorld {
+        &self.mock_state().world
+    }
+
+    #[inline]
+    pub fn mock_world_mut(&mut self) -> &mut crate::world::MockWorld {
+        &mut self.mock_state_mut().world
+    }
+
+    #[inline]
+    pub fn live_handle_count(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mock_state().tracker.live_count()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn released_handles(&self) -> Vec<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mock_state().tracker.released_handles()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Vec::new()
+        }
+    }
+
+    pub fn clear_world(&mut self) {
+        let state = self.mock_state_mut();
+        state.world = crate::world::MockWorld::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        state.tracker.clear();
     }
 
     pub fn clear(&mut self) {

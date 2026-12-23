@@ -471,6 +471,25 @@ namespace kFSW.Core
             return guestMatches.Count == 1 ? guestMatches[0] : LongestCommonPrefix(guestMatches);
         }
 
+        /// <summary>
+        /// Returns <c>true</c> when <c>Update()</c> must drain pending actions because <c>FixedUpdate()</c>
+        /// is not running or returns early (paused, unloaded vessel, or packed on-rails timewarp).
+        /// </summary>
+        public static bool ShouldDrainInUpdate(bool vesselLoaded, bool vesselPacked, bool isPaused)
+        {
+            return isPaused || !vesselLoaded || vesselPacked;
+        }
+
+        /// <summary>
+        /// Returns <c>true</c> when <c>Update()</c> may dispatch Layer 2 guest commands (<c>kfsw_on_command</c> /
+        /// <c>kfsw_on_abort</c>): only when the vessel is loaded and packed (on-rails timewarp) and not paused.
+        /// Unpacked unpaused flight drains guest commands in <c>FixedUpdate()</c> to preserve tick ordering.
+        /// </summary>
+        public static bool ShouldDrainGuestCommandsInUpdate(bool vesselLoaded, bool vesselPacked, bool isPaused)
+        {
+            return vesselLoaded && vesselPacked && !isPaused;
+        }
+
         private static ParsedCommand Error(string rawInput, string message)
         {
             return new ParsedCommand(CommandKind.ParseError, rawInput, errorMessage: message);

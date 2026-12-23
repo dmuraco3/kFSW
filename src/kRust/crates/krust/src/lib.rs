@@ -5,8 +5,10 @@ extern crate alloc;
 
 pub mod app;
 pub mod context;
+pub mod handles;
 pub mod math;
 pub mod types;
+pub mod world;
 
 #[doc(hidden)]
 #[path = "private.rs"]
@@ -35,15 +37,27 @@ pub use krust_sys::{
 
 pub use crate::app::{AbortAction, CommandHandler, FlightSoftware};
 pub use crate::context::{FlightContext, HudMessage, LogEntry, LogLevel, MockFlightContext};
+pub use crate::handles::{Body, ManeuverNode, Part, PartModule, Target, VecDraw, Vessel};
 pub use crate::math::{PidController, Quatd, Vec3d};
 pub use crate::types::{ControlCommand, TelemetryFrame};
+pub use crate::world::{
+    BodiesApi, BurnVector, DockingPortFacing, MockBody, MockManeuverNode, MockPart,
+    MockPartModule, MockTarget, MockVecDraw, MockVessel, MockWarpCall, MockWorld, NodesApi,
+    OrbitApi, OrbitState, PartsApi, ResourceScope, ResourceTotals, ResourcesApi, TargetsApi,
+    VecDrawApi, VecDrawFrame, VesselsApi, WarpApi, WarpStatus,
+};
 
 /// Common imports for flight software programs (`use krust::prelude::*;`).
 pub mod prelude {
     pub use crate::app::{AbortAction, CommandHandler, FlightSoftware};
     pub use crate::context::{FlightContext, HudMessage, LogEntry, LogLevel, MockFlightContext};
+    pub use crate::handles::{Body, ManeuverNode, Part, PartModule, Target, VecDraw, Vessel};
     pub use crate::math::{PidController, Quatd, Vec3d};
     pub use crate::types::{ControlCommand, TelemetryFrame};
+    pub use crate::world::{
+        BurnVector, DockingPortFacing, OrbitState, ResourceScope, ResourceTotals, VecDrawFrame,
+        WarpStatus,
+    };
     pub use crate::{
         app, commands, AbiError, BodyInfo, BodyInfoFlags, CookedFlags, DiscreteTriggers, GuiEvent,
         GuiEventType, KwasmStatus, ModeFlags, OrbitEndTransition, OrbitPatchInfo, PartInfo,

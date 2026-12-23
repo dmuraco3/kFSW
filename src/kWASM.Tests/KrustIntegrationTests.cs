@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using kFSW.Core;
@@ -695,6 +696,1168 @@ namespace kWASM.Tests
             Assert.Equal(KwasmStatus.Ok, hyp.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
             Assert.Equal(0.0f, cmd.Throttle);
             Assert.Contains("phase=Orbit", SendCommand(hyp, "mission_status"));
+        }
+
+        private sealed class M5MockDispatcher : IKwasmHostDispatcher
+        {
+            public sealed class MockModule
+            {
+                public string Name { get; }
+                public HashSet<string> SupportedEvents { get; } = new HashSet<string>(StringComparer.Ordinal);
+                public List<string> EventsTriggered { get; } = new List<string>();
+
+                public MockModule(string name, params string[] supportedEvents)
+                {
+                    Name = name;
+                    foreach (string ev in supportedEvents)
+                    {
+                        SupportedEvents.Add(ev);
+                    }
+                }
+            }
+
+            public sealed class MockPart
+            {
+                public string Tag { get; }
+                public Dictionary<string, MockModule> Modules { get; } = new Dictionary<string, MockModule>(StringComparer.OrdinalIgnoreCase);
+
+                public MockPart(string tag)
+                {
+                    Tag = tag;
+                }
+            }
+
+            public sealed class MockBody
+            {
+                public string Name { get; }
+                public BodyInfo Info;
+                public Vec3d PosEci;
+                public Vec3d VelEci;
+
+                public MockBody(string name, BodyInfo info, Vec3d posEci, Vec3d velEci)
+                {
+                    Name = name;
+                    Info = info;
+                    PosEci = posEci;
+                    VelEci = velEci;
+                }
+            }
+
+            public sealed class MockNode
+            {
+                public double Ut;
+                public double Radial;
+                public double Normal;
+                public double Prograde;
+                public Vec3d? OverrideBurnVector;
+                public bool Removed;
+            }
+
+            public sealed class MockVecDraw
+            {
+                public uint Frame;
+                public Vec3d Start;
+                public Vec3d Vec;
+                public uint Rgba;
+                public float Width;
+                public string Label = string.Empty;
+                public bool Visible = true;
+                public bool Destroyed;
+            }
+
+            public HandleTable Handles { get; }
+            public RecordingDispatcher BaseLog { get; } = new RecordingDispatcher();
+            public List<MockPart> Parts { get; } = new List<MockPart>();
+            public List<MockBody> Bodies { get; } = new List<MockBody>();
+            public MockBody? CurrentBody { get; set; }
+            public MockBody? TargetBody { get; set; }
+            public Vec3d VesselPosEci { get; set; }
+            public Vec3d VesselVelEci { get; set; }
+            public List<OrbitPatchInfo> VesselPatches { get; } = new List<OrbitPatchInfo>();
+            public List<MockNode> Nodes { get; } = new List<MockNode>();
+            public List<MockVecDraw> VecDraws { get; } = new List<MockVecDraw>();
+            public List<double> WarpToTargets { get; } = new List<double>();
+            public Queue<AbiError> WarpToErrorQueue { get; } = new Queue<AbiError>();
+            public bool WarpToKeepRateOne { get; set; }
+            public int WarpCancelCount { get; private set; }
+            public double WarpRate { get; set; } = 1.0;
+            public bool IsPhysicsWarp { get; set; }
+            public int NodeUpdateCount { get; private set; }
+            public Action<MockNode, List<OrbitPatchInfo>>? OnNodeUpdated { get; set; }
+
+            public M5MockDispatcher()
+            {
+                Handles = new HandleTable(HandleTable.DefaultCapacity, (kind, target) =>
+                {
+                    if (kind == HandleKind.VecDraw && target is MockVecDraw vd)
+                    {
+                        vd.Destroyed = true;
+                    }
+                });
+            }
+
+            public long Dispatch(KwasmImportId importId, IKwasmCallerMemory memory, ref KwasmCallArgs args)
+            {
+                switch (importId)
+                {
+                    case KwasmImportId.HostLog:
+                    case KwasmImportId.HostHudText:
+                    case KwasmImportId.HostSetStatus:
+                        return BaseLog.Dispatch(importId, memory, ref args);
+
+                    case KwasmImportId.HostHandleRelease:
+                        return Handles.Release(args.GetU64(0)) ? (long)AbiError.Ok : (long)AbiError.InvalidHandle;
+
+                    case KwasmImportId.HostHandleIsValid:
+                        return Handles.IsValid(args.GetU64(0)) ? 1L : 0L;
+
+                    case KwasmImportId.HostPartList:
+                    {
+                        uint outPtr = args.GetU32(0);
+                        uint cap = args.GetU32(1);
+                        if (cap == 0u)
+                        {
+                            return Parts.Count;
+                        }
+                        if (cap < (uint)Parts.Count)
+                        {
+                            return (long)AbiError.BufferTooSmall;
+                        }
+                        for (int i = 0; i < Parts.Count; i++)
+                        {
+                            ulong h = Handles.Allocate(HandleKind.Part, Parts[i]);
+                            AbiError err = WriteStruct(memory, outPtr + (uint)(i * sizeof(ulong)), h);
+                            if (err != AbiError.Ok)
+                            {
+                                return (long)err;
+                            }
+                        }
+                        return Parts.Count;
+                    }
+
+                    case KwasmImportId.HostPartGetModule:
+                    {
+                        ulong partH = args.GetU64(0);
+                        uint namePtr = args.GetU32(1);
+                        uint nameLen = args.GetU32(2);
+                        if (!Handles.TryGet<MockPart>(partH, HandleKind.Part, out MockPart? part) || part == null)
+                        {
+                            return 0L;
+                        }
+                        string? name = ReadUtf8(memory, namePtr, nameLen, out AbiError err);
+                        if (err != AbiError.Ok || name == null || !part.Modules.TryGetValue(name, out MockModule? mod))
+                        {
+                            return 0L;
+                        }
+                        return unchecked((long)Handles.Allocate(HandleKind.PartModule, mod));
+                    }
+
+                    case KwasmImportId.HostModuleDoEvent:
+                    {
+                        ulong modH = args.GetU64(0);
+                        uint evPtr = args.GetU32(1);
+                        uint evLen = args.GetU32(2);
+                        if (!Handles.TryGet<MockModule>(modH, HandleKind.PartModule, out MockModule? mod) || mod == null)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        string? ev = ReadUtf8(memory, evPtr, evLen, out AbiError err);
+                        if (err != AbiError.Ok || ev == null)
+                        {
+                            return (long)err;
+                        }
+                        if (!mod.SupportedEvents.Contains(ev))
+                        {
+                            return (long)AbiError.NotFound;
+                        }
+                        mod.EventsTriggered.Add(ev);
+                        return (long)AbiError.Ok;
+                    }
+
+                    case KwasmImportId.HostBodyCurrent:
+                        return CurrentBody == null ? 0L : unchecked((long)Handles.Allocate(HandleKind.Body, CurrentBody));
+
+                    case KwasmImportId.HostBodyFind:
+                    {
+                        string? name = ReadUtf8(memory, args.GetU32(0), args.GetU32(1), out AbiError err);
+                        if (err != AbiError.Ok || string.IsNullOrEmpty(name))
+                        {
+                            return 0L;
+                        }
+                        for (int i = 0; i < Bodies.Count; i++)
+                        {
+                            if (string.Equals(Bodies[i].Name, name, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return unchecked((long)Handles.Allocate(HandleKind.Body, Bodies[i]));
+                            }
+                        }
+                        return 0L;
+                    }
+
+                    case KwasmImportId.HostBodyGetInfo:
+                    {
+                        ulong bodyH = args.GetU64(0);
+                        uint outPtr = args.GetU32(1);
+                        if (!Handles.TryGet<MockBody>(bodyH, HandleKind.Body, out MockBody? body) || body == null)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        return (long)WriteStruct(memory, outPtr, body.Info);
+                    }
+
+                    case KwasmImportId.HostOrbitPredictPosVel:
+                    {
+                        ulong targetH = args.GetU64(0);
+                        uint outPosPtr = args.GetU32(2);
+                        uint outVelPtr = args.GetU32(3);
+                        Vec3d pos;
+                        Vec3d vel;
+                        if (targetH == 0UL)
+                        {
+                            pos = VesselPosEci;
+                            vel = VesselVelEci;
+                        }
+                        else if (Handles.TryGet<MockBody>(targetH, HandleKind.Body, out MockBody? body) && body != null)
+                        {
+                            pos = body.PosEci;
+                            vel = body.VelEci;
+                        }
+                        else
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+
+                        AbiError posErr = WriteStruct(memory, outPosPtr, pos);
+                        if (posErr != AbiError.Ok)
+                        {
+                            return (long)posErr;
+                        }
+                        return (long)WriteStruct(memory, outVelPtr, vel);
+                    }
+
+                    case KwasmImportId.HostOrbitGetPatchCount:
+                        return VesselPatches.Count;
+
+                    case KwasmImportId.HostOrbitGetPatchInfo:
+                    {
+                        uint idx = args.GetU32(1);
+                        uint outPtr = args.GetU32(2);
+                        if (idx >= (uint)VesselPatches.Count)
+                        {
+                            return (long)AbiError.InvalidArg;
+                        }
+                        return (long)WriteStruct(memory, outPtr, VesselPatches[(int)idx]);
+                    }
+
+                    case KwasmImportId.HostNodeCreate:
+                    {
+                        var node = new MockNode
+                        {
+                            Ut = args.GetF64(0),
+                            Radial = args.GetF64(1),
+                            Normal = args.GetF64(2),
+                            Prograde = args.GetF64(3),
+                        };
+                        Nodes.Add(node);
+                        return unchecked((long)Handles.Allocate(HandleKind.ManeuverNode, node));
+                    }
+
+                    case KwasmImportId.HostNodeUpdate:
+                    {
+                        ulong nodeH = args.GetU64(0);
+                        if (!Handles.TryGet<MockNode>(nodeH, HandleKind.ManeuverNode, out MockNode? node) || node == null || node.Removed)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        node.Ut = args.GetF64(1);
+                        node.Radial = args.GetF64(2);
+                        node.Normal = args.GetF64(3);
+                        node.Prograde = args.GetF64(4);
+                        NodeUpdateCount++;
+                        OnNodeUpdated?.Invoke(node, VesselPatches);
+                        return (long)AbiError.Ok;
+                    }
+
+                    case KwasmImportId.HostNodeRemove:
+                    {
+                        ulong nodeH = args.GetU64(0);
+                        if (!Handles.TryGet<MockNode>(nodeH, HandleKind.ManeuverNode, out MockNode? node) || node == null || node.Removed)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        node.Removed = true;
+                        Handles.Release(nodeH);
+                        return (long)AbiError.Ok;
+                    }
+
+                    case KwasmImportId.HostNodeGetNext:
+                    {
+                        MockNode? earliest = null;
+                        double bestUt = double.PositiveInfinity;
+                        for (int i = 0; i < Nodes.Count; i++)
+                        {
+                            MockNode n = Nodes[i];
+                            if (!n.Removed && n.Ut < bestUt)
+                            {
+                                bestUt = n.Ut;
+                                earliest = n;
+                            }
+                        }
+                        return earliest == null ? 0L : unchecked((long)Handles.Allocate(HandleKind.ManeuverNode, earliest));
+                    }
+
+                    case KwasmImportId.HostNodeGetBurnVector:
+                    {
+                        ulong nodeH = args.GetU64(0);
+                        uint outVecPtr = args.GetU32(1);
+                        uint outUtPtr = args.GetU32(2);
+                        if (!Handles.TryGet<MockNode>(nodeH, HandleKind.ManeuverNode, out MockNode? node) || node == null || node.Removed)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        Vec3d burnVec = node.OverrideBurnVector ?? new Vec3d(node.Prograde, node.Normal, node.Radial);
+                        AbiError vecErr = WriteStruct(memory, outVecPtr, burnVec);
+                        if (vecErr != AbiError.Ok)
+                        {
+                            return (long)vecErr;
+                        }
+                        return (long)WriteStruct(memory, outUtPtr, node.Ut);
+                    }
+
+                    case KwasmImportId.HostWarpSetRate:
+                        return (long)AbiError.Ok;
+
+                    case KwasmImportId.HostWarpTo:
+                        WarpToTargets.Add(args.GetF64(0));
+                        if (WarpToErrorQueue.Count > 0)
+                        {
+                            AbiError err = WarpToErrorQueue.Dequeue();
+                            if (err != AbiError.Ok)
+                            {
+                                return (long)err;
+                            }
+                        }
+                        if (!WarpToKeepRateOne)
+                        {
+                            WarpRate = 100.0;
+                        }
+                        return (long)AbiError.Ok;
+
+                    case KwasmImportId.HostWarpCancel:
+                        WarpCancelCount++;
+                        WarpRate = 1.0;
+                        return (long)AbiError.Ok;
+
+                    case KwasmImportId.HostWarpGetStatus:
+                    {
+                        AbiError rateErr = WriteStruct(memory, args.GetU32(0), WarpRate);
+                        if (rateErr != AbiError.Ok)
+                        {
+                            return (long)rateErr;
+                        }
+                        return (long)WriteStruct(memory, args.GetU32(1), IsPhysicsWarp ? 1u : 0u);
+                    }
+
+                    case KwasmImportId.HostTargetCurrent:
+                        return TargetBody == null ? 0L : unchecked((long)Handles.Allocate(HandleKind.Body, TargetBody));
+
+                    case KwasmImportId.HostTargetSet:
+                    {
+                        ulong targetH = args.GetU64(0);
+                        if (!Handles.TryGet<MockBody>(targetH, HandleKind.Body, out MockBody? body) || body == null)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        TargetBody = body;
+                        return (long)AbiError.Ok;
+                    }
+
+                    case KwasmImportId.HostTargetClear:
+                        TargetBody = null;
+                        return (long)AbiError.Ok;
+
+                    case KwasmImportId.HostVecdrawCreate:
+                    {
+                        if (ReadStruct(memory, args.GetU32(1), out Vec3d start) != AbiError.Ok ||
+                            ReadStruct(memory, args.GetU32(2), out Vec3d vec) != AbiError.Ok)
+                        {
+                            return 0L;
+                        }
+                        string? label = ReadUtf8(memory, args.GetU32(5), args.GetU32(6), out AbiError lblErr);
+                        if (lblErr != AbiError.Ok)
+                        {
+                            return 0L;
+                        }
+                        var vd = new MockVecDraw
+                        {
+                            Frame = args.GetU32(0),
+                            Start = start,
+                            Vec = vec,
+                            Rgba = args.GetU32(3),
+                            Width = args.GetF32(4),
+                            Label = label ?? string.Empty,
+                        };
+                        VecDraws.Add(vd);
+                        return unchecked((long)Handles.Allocate(HandleKind.VecDraw, vd));
+                    }
+
+                    case KwasmImportId.HostVecdrawUpdate:
+                    {
+                        ulong vdH = args.GetU64(0);
+                        if (!Handles.TryGet<MockVecDraw>(vdH, HandleKind.VecDraw, out MockVecDraw? vd) || vd == null || vd.Destroyed)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        AbiError startErr = ReadStruct(memory, args.GetU32(2), out Vec3d start);
+                        if (startErr != AbiError.Ok)
+                        {
+                            return (long)startErr;
+                        }
+                        AbiError vecErr = ReadStruct(memory, args.GetU32(3), out Vec3d vec);
+                        if (vecErr != AbiError.Ok)
+                        {
+                            return (long)vecErr;
+                        }
+                        vd.Frame = args.GetU32(1);
+                        vd.Start = start;
+                        vd.Vec = vec;
+                        vd.Rgba = args.GetU32(4);
+                        vd.Visible = args.GetU32(5) != 0u;
+                        return (long)AbiError.Ok;
+                    }
+
+                    case KwasmImportId.HostVecdrawDestroy:
+                    {
+                        ulong vdH = args.GetU64(0);
+                        if (!Handles.TryGet<MockVecDraw>(vdH, HandleKind.VecDraw, out MockVecDraw? vd) || vd == null || vd.Destroyed)
+                        {
+                            return (long)AbiError.InvalidHandle;
+                        }
+                        vd.Destroyed = true;
+                        Handles.Release(vdH);
+                        return (long)AbiError.Ok;
+                    }
+
+                    default:
+                        return (long)AbiError.Unsupported;
+                }
+            }
+
+            private static string? ReadUtf8(IKwasmCallerMemory memory, uint ptr, uint len, out AbiError err)
+            {
+                if (len == 0u)
+                {
+                    err = AbiError.Ok;
+                    return string.Empty;
+                }
+
+                byte[] buf = new byte[len];
+                err = memory.Read(ptr, buf, 0, buf.Length);
+                return err == AbiError.Ok ? Encoding.UTF8.GetString(buf) : null;
+            }
+
+            private static unsafe AbiError WriteStruct<T>(IKwasmCallerMemory memory, uint guestPtr, T value) where T : unmanaged
+            {
+                int size = sizeof(T);
+                byte[] buf = new byte[size];
+                MemoryMarshal.Write(buf.AsSpan(), in value);
+                return memory.Write(guestPtr, buf, 0, size);
+            }
+
+            private static unsafe AbiError ReadStruct<T>(IKwasmCallerMemory memory, uint guestPtr, out T value) where T : unmanaged
+            {
+                int size = sizeof(T);
+                byte[] buf = new byte[size];
+                AbiError err = memory.Read(guestPtr, buf, 0, size);
+                value = err == AbiError.Ok ? MemoryMarshal.Read<T>(buf.AsSpan()) : default;
+                return err;
+            }
+        }
+
+        private static M5MockDispatcher CreateKerbinMunDispatcher(string solarEventName = "Extend")
+        {
+            const double kerbinMu = 3.5316e12;
+            const double kerbinRadius = 600_000.0;
+            const double munMu = 6.5138398e10;
+            const double munRadius = 200_000.0;
+            const double munSma = 12_000_000.0;
+
+            var dispatcher = new M5MockDispatcher();
+            var kerbin = new M5MockDispatcher.MockBody(
+                "Kerbin",
+                new BodyInfo
+                {
+                    Mu = kerbinMu,
+                    RadiusM = kerbinRadius,
+                    AtmHeightM = 70_000.0,
+                    SoiRadiusM = 84_159_286.0,
+                    BodyId = 1,
+                    ParentBodyId = 0,
+                    Flags = (uint)BodyInfoFlags.HasAtmosphere,
+                },
+                new Vec3d(0.0, 0.0, 0.0),
+                new Vec3d(0.0, 0.0, 0.0));
+
+            double munAngle = 115.0 * Math.PI / 180.0;
+            double munV = Math.Sqrt(kerbinMu / munSma);
+            var mun = new M5MockDispatcher.MockBody(
+                "Mun",
+                new BodyInfo
+                {
+                    Mu = munMu,
+                    RadiusM = munRadius,
+                    SoiRadiusM = 2_429_559.0,
+                    BodyId = 2,
+                    ParentBodyId = 1,
+                },
+                new Vec3d(munSma * Math.Cos(munAngle), munSma * Math.Sin(munAngle), 0.0),
+                new Vec3d(-munV * Math.Sin(munAngle), munV * Math.Cos(munAngle), 0.0));
+
+            dispatcher.Bodies.Add(kerbin);
+            dispatcher.Bodies.Add(mun);
+            dispatcher.CurrentBody = kerbin;
+
+            double kerbinOrbV = Math.Sqrt(kerbinMu / 680_000.0);
+            dispatcher.VesselPosEci = new Vec3d(680_000.0, 0.0, 0.0);
+            dispatcher.VesselVelEci = new Vec3d(0.0, kerbinOrbV, 0.0);
+
+            dispatcher.VesselPatches.Add(new OrbitPatchInfo
+            {
+                BodyId = 1,
+                EndTransition = (uint)OrbitEndTransition.Encounter,
+                StartUt = 100.0,
+                EndUt = 26_785.0,
+            });
+            dispatcher.VesselPatches.Add(new OrbitPatchInfo
+            {
+                BodyId = 2,
+                PeriapsisM = 50_000.0,
+                SemiMajorAxisM = -180_000.0,
+                StartUt = 26_785.0,
+                EndUt = 28_785.0,
+            });
+
+            var solarPart = new M5MockDispatcher.MockPart("solar_1");
+            solarPart.Modules["ModuleDeployableSolarPanel"] = new M5MockDispatcher.MockModule(
+                "ModuleDeployableSolarPanel",
+                solarEventName);
+            dispatcher.Parts.Add(solarPart);
+
+            return dispatcher;
+        }
+
+        private static TelemetryFrame MakeMunTelemetry(double ut, uint tickCount, int bodyId = 1)
+        {
+            TelemetryFrame tlm = MakeTelemetry(80_000.0, Situation.Orbiting, tickCount);
+            tlm.Ut = ut;
+            tlm.MainBodyId = bodyId;
+            tlm.BodyMu = bodyId == 2 ? 6.5138398e10 : 3.5316e12;
+            tlm.BodyRadius = bodyId == 2 ? 200_000.0 : 600_000.0;
+            tlm.PosEci = bodyId == 2 ? new Vec3d(250_000.0, 0.0, 0.0) : new Vec3d(680_000.0, 0.0, 0.0);
+            tlm.VelEci = bodyId == 2 ? new Vec3d(0.0, 800.0, 0.0) : new Vec3d(0.0, 2278.9, 0.0);
+            tlm.AttitudeEci = bodyId == 2 ? new Quatd(0.0, 0.0, 1.0, 0.0) : Quatd.Identity;
+            tlm.Periapsis = bodyId == 2 ? 50_000.0 : 80_000.0;
+            tlm.SemiMajorAxis = bodyId == 2 ? -180_000.0 : 680_000.0;
+            tlm.Mass = 5_000.0;
+            tlm.MaxThrust = 60_000.0;
+            tlm.SteeringErrorRad = 0.01;
+            return tlm;
+        }
+
+        private static double ExtractMetricDouble(string status, string key)
+        {
+            string prefix = key + "=";
+            foreach (string part in status.Split(' '))
+            {
+                if (part.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    return double.Parse(part.Substring(prefix.Length), System.Globalization.CultureInfo.InvariantCulture);
+                }
+            }
+            throw new Xunit.Sdk.XunitException($"Missing '{key}' in status '{status}'");
+        }
+
+        [Fact]
+        public void MunTransferM5_WasmSizeManifestFullMissionAndZeroLeakedHandles()
+        {
+            byte[] wasm = TestFixtures.LoadWasm("mun_transfer_m5.wasm");
+            Assert.True(wasm.Length < 512 * 1024, $"mun_transfer_m5.wasm exceeded 512 KiB: {wasm.Length} B");
+
+            using var engine = TestFixtures.CreateEngine();
+            using var module = engine.CompileModule(wasm);
+            var dispatcher = CreateKerbinMunDispatcher();
+            using var instance = engine.Instantiate(module, dispatcher);
+
+            Assert.Equal(KwasmStatus.Ok, instance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains(dispatcher.BaseLog.Logs, entry => entry.Message.Contains("MunTransferM5 ready", StringComparison.Ordinal));
+
+            byte[] manifestBuf = new byte[KwasmAbiConstants.ScratchSize];
+            int manifestLen = instance.GetCommandManifest(manifestBuf, KwasmAbiConstants.DefaultFuelBudget);
+            Assert.True(manifestLen > 0, $"GetCommandManifest failed: {instance.LastError}");
+            List<string> names = CommandProcessor.ExtractManifestCommandNames(Encoding.UTF8.GetString(manifestBuf, 0, manifestLen));
+            Assert.Contains("start_transfer", names);
+            Assert.Contains("mun_status", names);
+            Assert.Contains("deploy_solar", names);
+
+            Assert.StartsWith("OK:", SendCommand(instance, "start_transfer 50000"), StringComparison.Ordinal);
+
+            // 1. Planning -> WarpingToTransfer
+            TelemetryFrame tlm = MakeMunTelemetry(100.0, 0u);
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.NotNull(dispatcher.TargetBody);
+            Assert.Equal("Mun", dispatcher.TargetBody!.Name);
+            Assert.Single(dispatcher.Nodes);
+            Assert.False(dispatcher.Nodes[0].Removed);
+            Assert.Single(dispatcher.VecDraws);
+            Assert.False(dispatcher.VecDraws[0].Destroyed);
+
+            string status = SendCommand(instance, "mun_status");
+            Assert.Contains("phase=WarpingToTransfer", status);
+            Assert.Contains("encounter=true", status);
+            double transferUt = ExtractMetricDouble(status, "transfer_ut");
+            double transferDv = ExtractMetricDouble(status, "transfer_dv");
+            Assert.True(transferUt >= 130.0);
+            double expectedTransferLead = Math.Clamp(0.5 * transferDv / 12.0, 5.0, 300.0);
+            Assert.True(expectedTransferLead > 30.0);
+
+            // 2. WarpingToTransfer triggers WarpTo with half-lead + 60s slew margin
+            tlm = MakeMunTelemetry(101.0, 1u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.NotEmpty(dispatcher.WarpToTargets);
+            Assert.InRange(
+                dispatcher.WarpToTargets[0],
+                transferUt - expectedTransferLead - 60.5,
+                transferUt - expectedTransferLead - 59.5);
+
+            // 3. Reached warp target -> WarpCancel & AligningTransfer
+            tlm = MakeMunTelemetry(transferUt - expectedTransferLead - 59.0, 2u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(1, dispatcher.WarpCancelCount);
+            Assert.Contains("phase=AligningTransfer", SendCommand(instance, "mun_status"));
+
+            // 4. AligningTransfer steers with zero throttle
+            tlm = MakeMunTelemetry(transferUt - expectedTransferLead - 30.0, 3u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0);
+            Assert.Equal(0.0f, cmd.Throttle);
+
+            // 5. BurningTransfer gates throttle when unaligned (> 25 deg), applies throttle when aligned
+            tlm = MakeMunTelemetry(transferUt - 1.0, 4u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            tlm = MakeMunTelemetry(transferUt, 5u);
+            tlm.AttitudeEci = new Quatd(0.0, 0.0, Math.Sin(Math.PI / 8.0), Math.Cos(Math.PI / 8.0)); // 45 deg off
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+
+            tlm = MakeMunTelemetry(transferUt + 0.5, 6u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True(cmd.Throttle > 0.05f);
+
+            // 6. Transfer burn complete -> removes node, destroys VecDraw, deploys solar, enters WarpingToMunPe
+            dispatcher.Nodes[0].OverrideBurnVector = new Vec3d(0.4, 0.0, 0.0);
+            tlm = MakeMunTelemetry(transferUt + 10.0, 7u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.True(dispatcher.Nodes[0].Removed);
+            Assert.True(dispatcher.VecDraws[0].Destroyed);
+            Assert.Equal(new[] { "Extend" }, dispatcher.Parts[0].Modules["ModuleDeployableSolarPanel"].EventsTriggered);
+            Assert.Contains("phase=WarpingToMunPe", SendCommand(instance, "mun_status"));
+            Assert.Contains("solar=true", SendCommand(instance, "mun_status"));
+
+            // 7. WarpingToMunPe respects 1.0s post-burn settle + thrust < 1.0 N, does NOT create capture node in Kerbin SOI, and warps to Mun SOI start - 60s
+            int warpCountBeforeSoi = dispatcher.WarpToTargets.Count;
+            tlm = MakeMunTelemetry(transferUt + 10.5, 8u, bodyId: 1);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCountBeforeSoi, dispatcher.WarpToTargets.Count);
+            Assert.Contains("warp=false", SendCommand(instance, "mun_status"));
+
+            tlm = MakeMunTelemetry(transferUt + 11.2, 9u, bodyId: 1);
+            tlm.CurrentThrust = 10.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCountBeforeSoi, dispatcher.WarpToTargets.Count);
+            Assert.Contains("warp=false", SendCommand(instance, "mun_status"));
+
+            tlm = MakeMunTelemetry(transferUt + 20.0, 10u, bodyId: 1);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Single(dispatcher.Nodes);
+            Assert.Single(dispatcher.VecDraws);
+            Assert.True(dispatcher.WarpToTargets.Count > warpCountBeforeSoi);
+            Assert.Equal(26_785.0 - 60.0, dispatcher.WarpToTargets[dispatcher.WarpToTargets.Count - 1], 3);
+            Assert.Contains("warp=true warp_rate=100", SendCommand(instance, "mun_status"));
+
+            // 8. Enter Mun SOI -> cancels SOI warp, creates capture node, amber VecDraw, and warps toward Pe
+            tlm = MakeMunTelemetry(26_790.0, 11u, bodyId: 2);
+            tlm.TimeToPe = 1_000.0;
+            tlm.Eccentricity = 1.4;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(2, dispatcher.WarpCancelCount);
+            Assert.Equal(2, dispatcher.Nodes.Count);
+            Assert.False(dispatcher.Nodes[1].Removed);
+            Assert.Equal(27_790.0, dispatcher.Nodes[1].Ut, 3);
+            Assert.Equal(2, dispatcher.VecDraws.Count);
+            Assert.False(dispatcher.VecDraws[1].Destroyed);
+
+            // 9. TimeToPe shift > 1s updates capture node UT
+            tlm = MakeMunTelemetry(26_800.0, 12u, bodyId: 2);
+            tlm.TimeToPe = 995.0;
+            tlm.Eccentricity = 1.4;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            double captureUt = ExtractMetricDouble(SendCommand(instance, "mun_status"), "capture_ut");
+            Assert.Equal(27_795.0, captureUt, 3);
+            Assert.Equal(27_795.0, dispatcher.Nodes[1].Ut, 3);
+
+            // 10. Reach Mun Pe warp target -> WarpCancel & AligningCapture
+            tlm = MakeMunTelemetry(captureUt - 19.0, 13u, bodyId: 2);
+            tlm.TimeToPe = 19.0;
+            tlm.Eccentricity = 1.4;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(3, dispatcher.WarpCancelCount);
+            Assert.Contains("phase=AligningCapture", SendCommand(instance, "mun_status"));
+
+            tlm = MakeMunTelemetry(captureUt - 1.0, 14u, bodyId: 2);
+            tlm.TimeToPe = 1.0;
+            tlm.Eccentricity = 1.4;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            // 11. BurningCapture gates throttle when unaligned, requires periapsis > 5_000 m, then completes
+            tlm = MakeMunTelemetry(captureUt, 15u, bodyId: 2);
+            tlm.TimeToPe = 0.0;
+            tlm.Eccentricity = 1.2;
+            tlm.AttitudeEci = Quatd.Identity; // +X vs -X burn = 180 deg off
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+
+            tlm = MakeMunTelemetry(captureUt + 1.0, 16u, bodyId: 2);
+            tlm.TimeToPe = 0.0;
+            tlm.Eccentricity = 1.2;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True(cmd.Throttle > 0.05f);
+
+            tlm = MakeMunTelemetry(captureUt + 2.0, 17u, bodyId: 2);
+            tlm.Eccentricity = 0.05;
+            tlm.Periapsis = 2_000.0; // <= 5_000 m must not complete
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains("phase=BurningCapture", SendCommand(instance, "mun_status"));
+
+            dispatcher.Nodes[1].OverrideBurnVector = new Vec3d(-0.2, 0.0, 0.0);
+            tlm = MakeMunTelemetry(captureUt + 5.0, 18u, bodyId: 2);
+            tlm.Eccentricity = 0.02;
+            tlm.Periapsis = 50_000.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.True(dispatcher.Nodes[1].Removed);
+            Assert.True(dispatcher.VecDraws[1].Destroyed);
+            Assert.Contains(dispatcher.BaseLog.HudMessages, h => h.Message == "Mun orbit achieved!");
+
+            string finalStatus = SendCommand(instance, "mun_status");
+            Assert.Contains("phase=Complete", finalStatus);
+            Assert.Contains("solar=true", finalStatus);
+            Assert.Contains("encounter=true", finalStatus);
+            Assert.Equal(0, dispatcher.Handles.Count);
+        }
+
+        [Fact]
+        public void MunTransferM5_SaveRestoreDeploySolarAndAbortCleanup()
+        {
+            byte[] wasm = TestFixtures.LoadWasm("mun_transfer_m5.wasm");
+            using var engine = TestFixtures.CreateEngine();
+            using var module = engine.CompileModule(wasm);
+
+            // 1. deploy_solar command fallback event & zero leaked handles
+            var fallbackDispatcher = CreateKerbinMunDispatcher("Extend Solar Panel");
+            using var solarInstance = engine.Instantiate(module, fallbackDispatcher);
+            Assert.Equal(KwasmStatus.Ok, solarInstance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.StartsWith("OK:", SendCommand(solarInstance, "deploy_solar"), StringComparison.Ordinal);
+            Assert.Equal(
+                new[] { "Extend Solar Panel" },
+                fallbackDispatcher.Parts[0].Modules["ModuleDeployableSolarPanel"].EventsTriggered);
+            Assert.Contains("solar=true", SendCommand(solarInstance, "mun_status"));
+            Assert.Equal(0, fallbackDispatcher.Handles.Count);
+
+            // 1b. deploy_solar with 0 panels keeps solar=false
+            var noSolarDispatcher = CreateKerbinMunDispatcher();
+            noSolarDispatcher.Parts.Clear();
+            using var noSolarInstance = engine.Instantiate(module, noSolarDispatcher);
+            Assert.Equal(KwasmStatus.Ok, noSolarInstance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.StartsWith("OK: extended 0 solar panel", SendCommand(noSolarInstance, "deploy_solar"), StringComparison.Ordinal);
+            Assert.Contains("solar=false", SendCommand(noSolarInstance, "mun_status"));
+            Assert.Equal(0, noSolarDispatcher.Handles.Count);
+
+            // 2. SaveState / LoadState round-trip mid-mission
+            var dispatcher = CreateKerbinMunDispatcher();
+            using var instance = engine.Instantiate(module, dispatcher);
+            Assert.Equal(KwasmStatus.Ok, instance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.StartsWith("OK:", SendCommand(instance, "start_transfer 75000"), StringComparison.Ordinal);
+
+            TelemetryFrame tlm = MakeMunTelemetry(100.0, 0u);
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            byte[] stateBuf = new byte[KwasmAbiConstants.ScratchSize];
+            int savedLen = instance.SaveState(stateBuf, out uint schemaVer, KwasmAbiConstants.EmergencyFuelBudget);
+            Assert.True(savedLen > 0);
+            Assert.Equal(1u, schemaVer);
+
+            var restoredDispatcher = CreateKerbinMunDispatcher();
+            restoredDispatcher.Nodes.Add(new M5MockDispatcher.MockNode
+            {
+                Ut = 500.0,
+                Prograde = 856.0,
+            });
+            using var restored = engine.Instantiate(module, restoredDispatcher);
+            Assert.Equal(KwasmStatus.Ok, restored.LoadState(stateBuf, savedLen, schemaVer, KwasmAbiConstants.EmergencyFuelBudget));
+            string restoredStatus = SendCommand(restored, "mun_status");
+            Assert.Contains("phase=WarpingToTransfer", restoredStatus);
+            Assert.Contains("alt_km=75.0", restoredStatus);
+
+            // 3. OnAbort cleans up active maneuver node & vecdraw and leaks 0 handles
+            byte[] abortReason = Encoding.UTF8.GetBytes("manual_abort");
+            Assert.Equal(
+                KwasmAbiConstants.AbortUnhandled,
+                instance.OnAbort(abortReason, abortReason.Length, KwasmAbiConstants.EmergencyFuelBudget, out _));
+            Assert.True(dispatcher.Nodes[0].Removed);
+            Assert.True(dispatcher.VecDraws[0].Destroyed);
+            Assert.Contains("phase=Failed", SendCommand(instance, "mun_status"));
+            Assert.Equal(0, dispatcher.Handles.Count);
+
+            Assert.Equal(
+                KwasmAbiConstants.AbortUnhandled,
+                restored.OnAbort(abortReason, abortReason.Length, KwasmAbiConstants.EmergencyFuelBudget, out _));
+            Assert.Equal(0, restoredDispatcher.Handles.Count);
+        }
+
+        [Fact]
+        public void MunTransferM5_PostBurnWarpSettleAndRetryWhenRejectedOrStuckAt1x()
+        {
+            byte[] wasm = TestFixtures.LoadWasm("mun_transfer_m5.wasm");
+            using var engine = TestFixtures.CreateEngine();
+            using var module = engine.CompileModule(wasm);
+            var dispatcher = CreateKerbinMunDispatcher();
+            using var instance = engine.Instantiate(module, dispatcher);
+
+            Assert.Equal(KwasmStatus.Ok, instance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.StartsWith("OK:", SendCommand(instance, "start_transfer 50000"), StringComparison.Ordinal);
+
+            TelemetryFrame tlm = MakeMunTelemetry(100.0, 0u);
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            double transferUt = ExtractMetricDouble(SendCommand(instance, "mun_status"), "transfer_ut");
+
+            // Enter AligningTransfer -> BurningTransfer -> cut off burn at transferUt + 10.0
+            tlm = MakeMunTelemetry(transferUt - 1.0, 1u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            tlm = MakeMunTelemetry(transferUt, 2u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            dispatcher.Nodes[0].OverrideBurnVector = new Vec3d(0.2, 0.0, 0.0);
+            int warpCallsAtCutoff = dispatcher.WarpToTargets.Count;
+            tlm = MakeMunTelemetry(transferUt + 10.0, 3u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains("phase=WarpingToMunPe", SendCommand(instance, "mun_status"));
+
+            // 1. Inside 1.0s settle window -> no warp_to
+            tlm = MakeMunTelemetry(transferUt + 10.5, 4u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsAtCutoff, dispatcher.WarpToTargets.Count);
+
+            // 2. Past 1.0s settle, but thrust >= 1.0 N -> no warp_to
+            tlm = MakeMunTelemetry(transferUt + 11.2, 5u);
+            tlm.CurrentThrust = 2.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsAtCutoff, dispatcher.WarpToTargets.Count);
+
+            // 3. First warp_to rejected by host (Err) -> warp remains false, does not stall
+            dispatcher.WarpToErrorQueue.Enqueue(AbiError.Unsupported);
+            tlm = MakeMunTelemetry(transferUt + 11.4, 6u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsAtCutoff + 1, dispatcher.WarpToTargets.Count);
+            Assert.Contains("warp=false warp_rate=1", SendCommand(instance, "mun_status"));
+
+            // 4. Within 2.0s cooldown -> does not retry yet
+            tlm = MakeMunTelemetry(transferUt + 12.5, 7u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsAtCutoff + 1, dispatcher.WarpToTargets.Count);
+
+            // 5. Retry succeeds with Ok, but KSP warp_rate stays 1.0 -> warp=true warp_rate=1 transiently
+            dispatcher.WarpToKeepRateOne = true;
+            tlm = MakeMunTelemetry(transferUt + 13.5, 8u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsAtCutoff + 2, dispatcher.WarpToTargets.Count);
+            Assert.Contains("warp=true warp_rate=1", SendCommand(instance, "mun_status"));
+
+            // 6. Within 2.0s cooldown while rate == 1 -> waits
+            tlm = MakeMunTelemetry(transferUt + 14.5, 9u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsAtCutoff + 2, dispatcher.WarpToTargets.Count);
+
+            // 7. After 2.0s cooldown with > 30s remaining -> retries warp_to and reaches rate=100
+            dispatcher.WarpToKeepRateOne = false;
+            tlm = MakeMunTelemetry(transferUt + 15.6, 10u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsAtCutoff + 3, dispatcher.WarpToTargets.Count);
+            Assert.Contains("warp=true warp_rate=100", SendCommand(instance, "mun_status"));
+        }
+
+        [Fact]
+        public void MunTransferM5_PlanningSweepAvoidsImpactAndZeroSweepWhenAlreadySafe()
+        {
+            byte[] wasm = TestFixtures.LoadWasm("mun_transfer_m5.wasm");
+            using var engine = TestFixtures.CreateEngine();
+            using var module = engine.CompileModule(wasm);
+
+            // 1. Safe initial Mun Pe (50 km) performs 0 node updates.
+            var safeDispatcher = CreateKerbinMunDispatcher();
+            using var safeInstance = engine.Instantiate(module, safeDispatcher);
+            Assert.Equal(KwasmStatus.Ok, safeInstance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.StartsWith("OK:", SendCommand(safeInstance, "start_transfer 50000"), StringComparison.Ordinal);
+
+            TelemetryFrame tlm = MakeMunTelemetry(100.0, 0u);
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, safeInstance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0, safeDispatcher.NodeUpdateCount);
+            Assert.Contains("phase=WarpingToTransfer", SendCommand(safeInstance, "mun_status"));
+
+            // 2. Impact initial Mun Pe (-192 km) sweeps <= 24 candidates and selects safe ~50 km node.
+            const double kerbinMu = 3.5316e12;
+            const double r1 = 680_000.0;
+            const double r2 = 12_000_000.0;
+            double aT = 0.5 * (r1 + r2);
+            double nominalDv = Math.Sqrt(kerbinMu * (2.0 / r1 - 1.0 / aT)) - Math.Sqrt(kerbinMu / r1);
+
+            var sweepDispatcher = CreateKerbinMunDispatcher();
+            sweepDispatcher.VesselPatches[1] = new OrbitPatchInfo
+            {
+                BodyId = 2,
+                PeriapsisM = -192_000.0,
+                SemiMajorAxisM = -180_000.0,
+                StartUt = 26_785.0,
+                EndUt = 28_785.0,
+            };
+            sweepDispatcher.OnNodeUpdated = (node, patches) =>
+            {
+                double peM = -150_000.0;
+                if (Math.Abs(node.Prograde - nominalDv) < 0.25)
+                {
+                    peM = -192_000.0;
+                }
+                else if (Math.Abs(node.Prograde - (nominalDv + 4.0)) < 0.25)
+                {
+                    peM = 50_000.0;
+                }
+                else if (Math.Abs(node.Prograde - (nominalDv + 8.0)) < 0.25)
+                {
+                    peM = 180_000.0;
+                }
+
+                OrbitPatchInfo munPatch = patches[1];
+                munPatch.PeriapsisM = peM;
+                patches[1] = munPatch;
+            };
+
+            using var sweepInstance = engine.Instantiate(module, sweepDispatcher);
+            Assert.Equal(KwasmStatus.Ok, sweepInstance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.StartsWith("OK:", SendCommand(sweepInstance, "start_transfer 50000"), StringComparison.Ordinal);
+
+            tlm = MakeMunTelemetry(100.0, 0u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, sweepInstance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            Assert.InRange(sweepDispatcher.NodeUpdateCount, 1, 25);
+            Assert.Single(sweepDispatcher.Nodes);
+            Assert.Equal(nominalDv + 4.0, sweepDispatcher.Nodes[0].Prograde, 1);
+
+            string status = SendCommand(sweepInstance, "mun_status");
+            Assert.Contains("phase=WarpingToTransfer", status);
+            Assert.Contains("encounter=true", status);
+            double plannedDv = ExtractMetricDouble(status, "transfer_dv");
+            Assert.Equal(nominalDv + 4.0, plannedDv, 1);
+        }
+
+        [Fact]
+        public void MunTransferM5_MunSoiNegativePeriapsisCorrectionAndCapture()
+        {
+            byte[] wasm = TestFixtures.LoadWasm("mun_transfer_m5.wasm");
+            using var engine = TestFixtures.CreateEngine();
+            using var module = engine.CompileModule(wasm);
+            var dispatcher = CreateKerbinMunDispatcher();
+            using var instance = engine.Instantiate(module, dispatcher);
+
+            Assert.Equal(KwasmStatus.Ok, instance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.StartsWith("OK:", SendCommand(instance, "start_transfer 50000"), StringComparison.Ordinal);
+
+            // Advance through Planning -> BurningTransfer -> WarpingToMunPe
+            TelemetryFrame tlm = MakeMunTelemetry(100.0, 0u);
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            double transferUt = ExtractMetricDouble(SendCommand(instance, "mun_status"), "transfer_ut");
+
+            tlm = MakeMunTelemetry(transferUt - 1.0, 1u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            tlm = MakeMunTelemetry(transferUt, 2u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            dispatcher.Nodes[0].OverrideBurnVector = new Vec3d(0.2, 0.0, 0.0);
+            tlm = MakeMunTelemetry(transferUt + 10.0, 3u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains("phase=WarpingToMunPe", SendCommand(instance, "mun_status"));
+
+            // Engage SOI warp in Kerbin SOI
+            tlm = MakeMunTelemetry(transferUt + 20.0, 4u);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            int warpCallsBeforeSoi = dispatcher.WarpToTargets.Count;
+            int warpCancelsBeforeSoi = dispatcher.WarpCancelCount;
+
+            // Enter Mun SOI with Pe = -192,298 m (impact trajectory!)
+            Vec3d rMun = new Vec3d(755_475.0, 0.0, 0.0);
+            Vec3d vMun = new Vec3d(-420.0, 60.0, 0.0);
+            tlm = MakeMunTelemetry(26_790.0, 5u, bodyId: 2);
+            tlm.AltitudeAsl = 555_475.0;
+            tlm.PosEci = rMun;
+            tlm.VelEci = vMun;
+            tlm.Periapsis = -192_298.0;
+            tlm.TimeToPe = 1_900.0;
+            tlm.Eccentricity = 1.4;
+            tlm.AttitudeEci = Quatd.Identity;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+
+            // Must NOT warp into the ground, must cancel warp, create no node, and enter CorrectingMunPe
+            Assert.Equal(warpCallsBeforeSoi, dispatcher.WarpToTargets.Count);
+            Assert.Equal(warpCancelsBeforeSoi + 1, dispatcher.WarpCancelCount);
+            Assert.Single(dispatcher.Nodes); // Only the removed TMI node
+            Assert.True(dispatcher.Nodes[0].Removed);
+            Assert.Contains("phase=CorrectingMunPe", SendCommand(instance, "mun_status"));
+            Assert.Contains("warp=false", SendCommand(instance, "mun_status"));
+
+            // Tick in CorrectingMunPe (unaligned) -> transverse steering + PE_FIX VecDraw + zero throttle
+            tlm.Ut = 26_791.0;
+            tlm.TickCount = 6u;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0);
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.Contains(dispatcher.VecDraws, vd => !vd.Destroyed && vd.Label == "PE_FIX" && vd.Rgba == 0x00CC_FFFFu);
+
+            // Verify nose direction x (+X rotated by CookedTargetEci) has r x dir aligned with +h = r x v
+            Quatd q = cmd.CookedTargetEci;
+            Vec3d cmdDir = new Vec3d(
+                1.0 - 2.0 * (q.Y * q.Y + q.Z * q.Z),
+                2.0 * (q.X * q.Y + q.W * q.Z),
+                2.0 * (q.X * q.Z - q.W * q.Y));
+            double rCrossDirZ = rMun.X * cmdDir.Y - rMun.Y * cmdDir.X;
+            double hZ = rMun.X * vMun.Y - rMun.Y * vMun.X;
+            Assert.True(rCrossDirZ > 0.0 && hZ > 0.0, $"Expected +h alignment, got rCrossDirZ={rCrossDirZ}, hZ={hZ}");
+
+            // Aligned -> conservative proportional throttle [0.05, 0.5]
+            tlm.Ut = 26_792.0;
+            tlm.TickCount = 7u;
+            tlm.AttitudeEci = cmd.CookedTargetEci;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.InRange(cmd.Throttle, 0.05f, 0.5f);
+
+            // Emergency low altitude (< 25 km) even unaligned -> full throttle 1.0
+            tlm.Ut = 26_793.0;
+            tlm.TickCount = 8u;
+            tlm.AltitudeAsl = 20_000.0;
+            tlm.AttitudeEci = Quatd.Identity;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(1.0f, cmd.Throttle);
+
+            // Reach target_pe (40 km) -> cuts throttle, destroys PE_FIX, sets 1.0s settle, returns to WarpingToMunPe
+            tlm.Ut = 26_800.0;
+            tlm.TickCount = 9u;
+            tlm.AltitudeAsl = 540_000.0;
+            tlm.Periapsis = 40_000.0;
+            tlm.TimeToPe = 1_000.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.Contains("phase=WarpingToMunPe", SendCommand(instance, "mun_status"));
+            Assert.All(dispatcher.VecDraws.FindAll(vd => vd.Label == "PE_FIX"), vd => Assert.True(vd.Destroyed));
+
+            // Inside 1.0s settle window -> creates capture node, does NOT engage warp_to yet
+            tlm.Ut = 26_800.5;
+            tlm.TickCount = 10u;
+            tlm.TimeToPe = 999.5;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(2, dispatcher.Nodes.Count);
+            Assert.False(dispatcher.Nodes[1].Removed);
+            Assert.Equal(warpCallsBeforeSoi, dispatcher.WarpToTargets.Count);
+
+            // Past 1.0s settle window -> engages warp_to to safe Mun Pe
+            tlm.Ut = 26_801.5;
+            tlm.TickCount = 11u;
+            tlm.TimeToPe = 998.5;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(warpCallsBeforeSoi + 1, dispatcher.WarpToTargets.Count);
+
+            // Complete capture burn
+            double captureUt = ExtractMetricDouble(SendCommand(instance, "mun_status"), "capture_ut");
+            tlm.Ut = captureUt - 15.0;
+            tlm.TickCount = 12u;
+            tlm.TimeToPe = 15.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains("phase=AligningCapture", SendCommand(instance, "mun_status"));
+
+            tlm.Ut = captureUt - 1.0;
+            tlm.TickCount = 13u;
+            tlm.TimeToPe = 1.0;
+            tlm.AttitudeEci = new Quatd(0.0, 0.0, 1.0, 0.0);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains("phase=BurningCapture", SendCommand(instance, "mun_status"));
+
+            dispatcher.Nodes[1].OverrideBurnVector = new Vec3d(-0.2, 0.0, 0.0);
+            tlm.Ut = captureUt + 2.0;
+            tlm.TickCount = 14u;
+            tlm.Eccentricity = 0.02;
+            tlm.Periapsis = 40_000.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.Contains("phase=Complete", SendCommand(instance, "mun_status"));
+            Assert.Equal(0, dispatcher.Handles.Count);
         }
     }
 }

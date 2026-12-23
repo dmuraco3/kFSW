@@ -337,5 +337,25 @@ namespace kWASM.Tests
             history.ResetCursor();
             Assert.Equal(string.Empty, history.MoveDown());
         }
+
+        [Theory]
+        [InlineData(true, false, false, false, false)] // Active unpacked flight: FixedUpdate drains everything
+        [InlineData(true, true, false, true, true)]    // On-rails timewarp (loaded & packed): Update drains Layer 1 + guest commands
+        [InlineData(true, true, true, true, false)]    // Paused during on-rails timewarp: Layer 1 only, defer guest calls
+        [InlineData(true, false, true, true, false)]   // Paused in normal flight: Layer 1 only, defer guest calls
+        [InlineData(false, false, false, true, false)] // Unloaded vessel: Layer 1 only, defer guest calls
+        [InlineData(false, true, false, true, false)]  // Unloaded + packed: Layer 1 only, defer guest calls
+        [InlineData(false, false, true, true, false)]  // Unloaded + paused: Layer 1 only, defer guest calls
+        [InlineData(false, true, true, true, false)]   // Unloaded + packed + paused: Layer 1 only, defer guest calls
+        public void UpdateDrainPolicyHandlesActiveFlightOnRailsWarpUnloadedAndPaused(
+            bool vesselLoaded,
+            bool vesselPacked,
+            bool isPaused,
+            bool expectedDrainInUpdate,
+            bool expectedAllowGuestInUpdate)
+        {
+            Assert.Equal(expectedDrainInUpdate, CommandProcessor.ShouldDrainInUpdate(vesselLoaded, vesselPacked, isPaused));
+            Assert.Equal(expectedAllowGuestInUpdate, CommandProcessor.ShouldDrainGuestCommandsInUpdate(vesselLoaded, vesselPacked, isPaused));
+        }
     }
 }

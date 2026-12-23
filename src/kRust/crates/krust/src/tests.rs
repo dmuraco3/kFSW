@@ -704,3 +704,402 @@ fn steering_helpers_match_eci_frame_and_fallbacks() {
     assert_eq!(cmd.cooked_max_stopping_time, 3.5);
     assert!((cmd.cooked_target_eci.angular_error_rad(custom_q)) < EPS);
 }
+
+#[test]
+fn raii_handles_drop_validity_and_target_conversions() {
+    use crate::handles::{Body, ManeuverNode, Part, PartModule, Target, VecDraw, Vessel};
+    use crate::world::{DockingPortFacing, MockBody, MockPart, MockPartModule, MockVessel, VecDrawFrame};
+    use krust_sys::{AbiError, BodyInfo, BodyInfoFlags, PartInfo, PartInfoFlags};
+
+    let mut mock = MockFlightContext::new();
+    mock.mock_world_mut().add_part(
+        MockPart::new(
+            "port",
+            PartInfo {
+                flags: PartInfoFlags::IS_DOCKING_PORT.bits(),
+                ..PartInfo::default()
+            },
+        )
+        .with_module("ModuleDockingNode", MockPartModule::new())
+        .with_docking_facing(DockingPortFacing {
+            pos_eci: Vec3d::UNIT_X,
+            dir_eci: Vec3d::UNIT_Y,
+            state: 1,
+        }),
+    );
+    mock.mock_world_mut().add_body(MockBody::new(
+        "Mun",
+        BodyInfo {
+            mu: 6.513_839_8e10,
+            radius_m: 200_000.0,
+            body_id: 2,
+            parent_body_id: 1,
+            flags: BodyInfoFlags::TIDALLY_LOCKED.bits(),
+            ..BodyInfo::default()
+        },
+    ));
+    mock.mock_world_mut()
+        .add_nearby_vessel(MockVessel::new("Lander", 500.0));
+
+    assert_eq!(mock.live_handle_count(), 0);
+    assert!(mock.released_handles().is_empty());
+
+    // Acquire all 6 primary handle types + Target in a nested scope and verify Drop releases all.
+    {
+        let parts: Vec<Part> = mock.parts().list().unwrap();
+        assert_eq!(parts.len(), 1);
+        let part = &parts[0];
+        let module: PartModule = mock.parts().get_module(part, "ModuleDockingNode").unwrap();
+        let body: Body = mock.bodies().find("Mun").unwrap();
+        let vessels: Vec<Vessel> = mock.vessels().list(1_000.0).unwrap();
+        assert_eq!(vessels.len(), 1);
+        let node: ManeuverNode = mock.nodes().create(1200.0, 0.0, 0.0, 860.0).unwrap();
+        let vd: VecDraw = mock
+            .vecdraw()
+            .create(
+                VecDrawFrame::BodyInertialVessel,
+                Vec3d::ZERO,
+                Vec3d::UNIT_X,
+                0x00FF_00FF,
+                0.2,
+                "burn",
+            )
+            .unwrap();
+
+        mock.targets().set_body(&body).unwrap();
+        let target: Target = mock.targets().current().unwrap();
+
+        assert!(part.is_valid());
+        assert!(module.is_valid());
+        assert!(body.is_valid());
+        assert!(vessels[0].is_valid());
+        assert!(node.is_valid());
+        assert!(vd.is_valid());
+        assert!(target.is_valid());
+        assert_eq!(mock.live_handle_count(), 7);
+        assert_eq!(part, part);
+        assert_ne!(part.raw(), 0);
+    }
+
+    assert_eq!(mock.live_handle_count(), 0);
+    assert_eq!(mock.released_handles().len(), 7);
+
+    // Target ownership conversion into Body / Vessel / Part without leaking or double-releasing.
+    let target = mock.targets().current().unwrap();
+    let target_raw = target.raw();
+    let body_from_target = target.into_body();
+    assert_eq!(body_from_target.raw(), target_raw);
+    assert!(body_from_target.is_valid());
+    let info = mock.bodies().get_info(&body_from_target).unwrap();
+    assert_eq!(info.body_id, 2);
+
+    // Re-interpreting a Body target handle as a Part must fail with InvalidHandle.
+    let wrong_part = body_from_target.into_target().into_part();
+    assert_eq!(mock.parts().get_info(&wrong_part), Err(AbiError::InvalidHandle));
+    drop(wrong_part);
+    assert_eq!(mock.live_handle_count(), 0);
+}
+
+#[test]
+fn world_api_parts_modules_resources_and_bounds() {
+    use crate::world::{MockPart, MockPartModule, ResourceScope, ResourceTotals};
+    use krust_sys::{AbiError, PartInfo, PartInfoFlags};
+
+    let mut mock = MockFlightContext::new();
+    let solar_mod = MockPartModule::new()
+        .with_f64("efficiency", 0.95)
+        .with_str("deployState", "RETRACTED")
+        .with_event("Extend Solar Panel")
+        .with_action("Toggle Panels");
+
+    mock.mock_world_mut().add_part(
+        MockPart::new(
+            "solar_port",
+            PartInfo {
+                mass_kg: 120.0,
+                dry_mass_kg: 120.0,
+                temp_k: 290.0,
+                max_temp_k: 1200.0,
+                flight_id: 42,
+                stage: 2,
+                decouple_stage: 1,
+                flags: PartInfoFlags::IS_ROOT.bits(),
+                _pad0: 0,
+            },
+        )
+        .with_module("ModuleDeployableSolarPanel", solar_mod)
+        .with_resource("ElectricCharge", 150.0, 200.0),
+    );
+    mock.mock_world_mut()
+        .set_vessel_resource("LiquidFuel", 360.0, 720.0);
+    mock.mock_world_mut()
+        .set_stage_resource("LiquidFuel", 180.0, 360.0);
+    mock.mock_world_mut()
+        .set_vessel_bounds(Vec3d::new(-2.0, -1.0, -1.0), Vec3d::new(3.5, 1.0, 1.0));
+
+    let tagged = mock.parts().find_by_tag("solar_port").unwrap();
+    assert_eq!(tagged.len(), 1);
+    let part = &tagged[0];
+
+    let info = mock.parts().get_info(part).unwrap();
+    assert_eq!(info.flight_id, 42);
+    assert!(PartInfoFlags::from_bits_truncate(info.flags).contains(PartInfoFlags::IS_ROOT));
+
+    mock.parts().make_reference(part).unwrap();
+    assert_eq!(mock.mock_world().reference_part_index, Some(0));
+
+    assert_eq!(
+        mock.parts().get_module(part, "MissingModule"),
+        Err(AbiError::NotFound)
+    );
+    let module = mock
+        .parts()
+        .get_module(part, "ModuleDeployableSolarPanel")
+        .unwrap();
+    assert!((mock.parts().get_field_f64(&module, "efficiency").unwrap() - 0.95).abs() < EPS);
+    mock.parts().set_field_f64(&module, "efficiency", 0.88).unwrap();
+    assert!((mock.parts().get_field_f64(&module, "efficiency").unwrap() - 0.88).abs() < EPS);
+    assert_eq!(
+        mock.parts().get_field_str(&module, "deployState").unwrap(),
+        "RETRACTED"
+    );
+
+    mock.parts().do_event(&module, "Extend Solar Panel").unwrap();
+    assert_eq!(
+        mock.parts().do_event(&module, "UnknownEvent"),
+        Err(AbiError::NotFound)
+    );
+    mock.parts().do_action(&module, "Toggle Panels", true).unwrap();
+    assert_eq!(
+        mock.mock_world().parts[0].modules["ModuleDeployableSolarPanel"].events_triggered,
+        vec!["Extend Solar Panel"]
+    );
+    assert_eq!(
+        mock.mock_world().parts[0].modules["ModuleDeployableSolarPanel"].actions_triggered,
+        vec![(String::from("Toggle Panels"), true)]
+    );
+
+    let bounds = mock.parts().vessel_bounds().unwrap();
+    assert_eq!(Vec3d::from_raw(bounds.max_frd), Vec3d::new(3.5, 1.0, 1.0));
+
+    assert_eq!(
+        mock.resources().vessel("LiquidFuel").unwrap(),
+        ResourceTotals {
+            amount: 360.0,
+            max: 720.0
+        }
+    );
+    assert_eq!(
+        mock.resources().stage("LiquidFuel").unwrap(),
+        ResourceTotals {
+            amount: 180.0,
+            max: 360.0
+        }
+    );
+    assert_eq!(
+        mock.resources().part(part, "ElectricCharge").unwrap(),
+        ResourceTotals {
+            amount: 150.0,
+            max: 200.0
+        }
+    );
+    assert_eq!(
+        mock.resources().query(ResourceScope::Part, None, "ElectricCharge"),
+        Err(AbiError::InvalidArg)
+    );
+
+    drop(module);
+    drop(tagged);
+    assert_eq!(mock.live_handle_count(), 0);
+}
+
+#[test]
+fn world_api_bodies_orbit_nodes_warp_targets_vessels_and_vecdraw() {
+    use crate::world::{
+        BurnVector, DockingPortFacing, MockBody, MockPart, MockVessel, MockWarpCall, OrbitState,
+        VecDrawFrame, WarpStatus,
+    };
+    use krust_sys::{AbiError, BodyInfo, BodyInfoFlags, OrbitEndTransition, OrbitPatchInfo, PartInfo};
+
+    let mut mock = MockFlightContext::new();
+    mock.mock_world_mut().add_body(
+        MockBody::new(
+            "Kerbin",
+            BodyInfo {
+                mu: 3.531_6e12,
+                radius_m: 600_000.0,
+                atm_height_m: 70_000.0,
+                rotation_period_s: 21_549.425,
+                soi_radius_m: 84_159_286.0,
+                body_id: 1,
+                parent_body_id: 0,
+                flags: (BodyInfoFlags::HAS_ATM | BodyInfoFlags::HAS_OCEAN).bits(),
+                _pad0: 0,
+            },
+        )
+        .with_terrain_fn(|lat, _lon| 100.0 + lat * 10.0)
+        .with_orbit(Vec3d::ZERO, Vec3d::ZERO),
+    );
+    mock.mock_world_mut().add_body(
+        MockBody::new(
+            "Mun",
+            BodyInfo {
+                mu: 6.513_839_8e10,
+                radius_m: 200_000.0,
+                soi_radius_m: 2_429_559.0,
+                body_id: 2,
+                parent_body_id: 1,
+                ..BodyInfo::default()
+            },
+        )
+        .with_terrain_altitude(450.0)
+        .with_orbit_predictor(|ut| OrbitState {
+            pos_eci: Vec3d::new(12_000_000.0, ut, 0.0),
+            vel_eci: Vec3d::new(0.0, 542.5, 0.0),
+        }),
+    );
+    mock.mock_world_mut()
+        .set_vessel_orbit(Vec3d::new(685_000.0, 0.0, 0.0), Vec3d::new(0.0, 2_270.0, 0.0));
+    mock.mock_world_mut().set_vessel_patches(vec![
+        OrbitPatchInfo {
+            apoapsis_m: 12_100_000.0,
+            periapsis_m: 85_000.0,
+            body_id: 1,
+            end_transition: OrbitEndTransition::ENCOUNTER.0,
+            ..OrbitPatchInfo::default()
+        },
+        OrbitPatchInfo {
+            periapsis_m: 35_000.0,
+            body_id: 2,
+            end_transition: OrbitEndTransition::FINAL.0,
+            ..OrbitPatchInfo::default()
+        },
+    ]);
+
+    // Bodies & terrain
+    let kerbin = mock.bodies().current().unwrap();
+    assert_eq!(mock.bodies().get_info(&kerbin).unwrap().body_id, 1);
+    assert!((mock.bodies().terrain_altitude(&kerbin, 0.5, 0.0).unwrap() - 105.0).abs() < EPS);
+    let mun = mock.bodies().find("Mun").unwrap();
+    assert!((mock.bodies().terrain_altitude(&mun, 0.0, 0.0).unwrap() - 450.0).abs() < EPS);
+    assert_eq!(mock.bodies().find("Eeloo"), Err(AbiError::NotFound));
+
+    // Orbit predictions & patches
+    let v_state = mock.orbit().predict_vessel(100.0).unwrap();
+    assert_eq!(v_state.pos_eci, Vec3d::new(685_000.0, 0.0, 0.0));
+    let m_state = mock.orbit().predict_body(&mun, 50.0).unwrap();
+    assert_eq!(m_state.pos_eci, Vec3d::new(12_000_000.0, 50.0, 0.0));
+    assert_eq!(mock.orbit().patch_count(0).unwrap(), 2);
+    let patches = mock.orbit().patches(0).unwrap();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(patches[0].end_transition, OrbitEndTransition::ENCOUNTER.0);
+    assert_eq!(patches[1].body_id, 2);
+
+    // Maneuver nodes: create two, verify next() returns earliest, update, burn_vector, remove
+    assert!(mock.nodes().next().is_none());
+    let n_late = mock.nodes().create(2000.0, 0.0, 0.0, 300.0).unwrap();
+    let n_early = mock.nodes().create(1000.0, 10.0, 20.0, 860.0).unwrap();
+    mock.mock_set_node_burn_vector(&n_early, Vec3d::new(860.0, 20.0, 10.0), 1000.0);
+    let next = mock.nodes().next().unwrap();
+    let bv = mock.nodes().burn_vector(&next).unwrap();
+    assert_eq!(
+        bv,
+        BurnVector {
+            dv_eci: Vec3d::new(860.0, 20.0, 10.0),
+            ut: 1000.0
+        }
+    );
+    mock.nodes().update(&n_early, 1050.0, 5.0, 15.0, 855.0).unwrap();
+    mock.nodes().remove(n_early).unwrap();
+    mock.nodes().remove(n_late).unwrap();
+    // `next` still holds a handle to the removed node until dropped; reading it now fails.
+    assert_eq!(mock.nodes().burn_vector(&next), Err(AbiError::InvalidHandle));
+    drop(next);
+    assert!(mock.nodes().next().is_none());
+
+    // Timewarp
+    mock.warp().set_rate(3, false).unwrap();
+    assert_eq!(
+        mock.warp().status().unwrap(),
+        WarpStatus {
+            rate: 50.0,
+            is_physics: false
+        }
+    );
+    mock.warp().warp_to(980.0).unwrap();
+    mock.warp().cancel().unwrap();
+    assert_eq!(
+        mock.warp().status().unwrap(),
+        WarpStatus {
+            rate: 1.0,
+            is_physics: false
+        }
+    );
+    assert_eq!(
+        mock.mock_world().warp_calls,
+        vec![
+            MockWarpCall::SetRate {
+                rate_index: 3,
+                physics_warp: false
+            },
+            MockWarpCall::WarpTo { target_ut: 980.0 },
+            MockWarpCall::Cancel,
+        ]
+    );
+
+    // Targets, nearby vessels & docking port facing
+    mock.mock_world_mut()
+        .add_nearby_vessel(MockVessel::new("Station", 250.0));
+    mock.mock_world_mut()
+        .add_nearby_vessel(MockVessel::new("FarSat", 5_000.0));
+    let nearby = mock.vessels().list(1_000.0).unwrap();
+    assert_eq!(nearby.len(), 1);
+    mock.targets().set_vessel(&nearby[0]).unwrap();
+    assert!(mock.targets().current().is_some());
+    mock.targets().clear().unwrap();
+    assert!(mock.targets().current().is_none());
+
+    mock.mock_world_mut().add_part(
+        MockPart::new("dock_a", PartInfo::default()).with_docking_facing(DockingPortFacing {
+            pos_eci: Vec3d::new(1.0, 2.0, 3.0),
+            dir_eci: Vec3d::UNIT_Z,
+            state: 2,
+        }),
+    );
+    let dock_parts = mock.parts().find_by_tag("dock_a").unwrap();
+    let facing = mock.vessels().docking_port_facing(&dock_parts[0]).unwrap();
+    assert_eq!(facing.dir_eci, Vec3d::UNIT_Z);
+    assert_eq!(facing.state, 2);
+
+    // VecDraw create, update, destroy & Drop cleanup
+    let vd1 = mock
+        .vecdraw()
+        .create(
+            VecDrawFrame::TopocentricEnu,
+            Vec3d::ZERO,
+            Vec3d::new(0.0, 10.0, 0.0),
+            0xFF00_00FF,
+            0.3,
+            "dv",
+        )
+        .unwrap();
+    mock.vecdraw()
+        .update(
+            &vd1,
+            VecDrawFrame::BodyInertialVessel,
+            Vec3d::UNIT_X,
+            Vec3d::UNIT_Y,
+            0x00FF_FFFF,
+            false,
+        )
+        .unwrap();
+    assert!(!mock.mock_world().vecdraws[0].visible);
+    mock.vecdraw().destroy(vd1).unwrap();
+    assert!(mock.mock_world().vecdraws[0].destroyed);
+
+    drop(dock_parts);
+    drop(nearby);
+    drop(mun);
+    drop(kerbin);
+    assert_eq!(mock.live_handle_count(), 0);
+}
