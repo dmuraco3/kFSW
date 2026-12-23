@@ -1,0 +1,129 @@
+/* kFSW Documentation Theme Polish — compatible with navy, dark, and light mdBook themes */
+
+:root {
+  --kfsw-live-bg: rgba(34, 197, 94, 0.14);
+  --kfsw-live-fg: #4ade80;
+  --kfsw-live-border: rgba(74, 222, 128, 0.35);
+
+  --kfsw-soon-bg: rgba(245, 158, 11, 0.14);
+  --kfsw-soon-fg: #fbbf24;
+  --kfsw-soon-border: rgba(251, 191, 36, 0.35);
+
+  --kfsw-shot-bg: rgba(56, 189, 248, 0.06);
+  --kfsw-shot-border: rgba(56, 189, 248, 0.45);
+}
+
+.light {
+  --kfsw-live-bg: rgba(22, 163, 74, 0.10);
+  --kfsw-live-fg: #15803d;
+  --kfsw-live-border: rgba(22, 163, 74, 0.35);
+
+  --kfsw-soon-bg: rgba(217, 119, 6, 0.10);
+  --kfsw-soon-fg: #b45309;
+  --kfsw-soon-border: rgba(217, 119, 6, 0.35);
+
+  --kfsw-shot-bg: rgba(2, 132, 199, 0.05);
+  --kfsw-shot-border: rgba(2, 132, 199, 0.45);
+}
+
+/* Status Badges */
+.status-badge {
+  display: inline-block;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.78em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.badge-live {
+  background-color: var(--kfsw-live-bg);
+  color: var(--kfsw-live-fg);
+  border: 1px solid var(--kfsw-live-border);
+}
+
+.badge-soon {
+  background-color: var(--kfsw-soon-bg);
+  color: var(--kfsw-soon-fg);
+  border: 1px solid var(--kfsw-soon-border);
+}
+
+/* Blockquotes & Screenshot Needed Callouts */
+.content blockquote {
+  border-left: 4px solid var(--quote-border);
+  background-color: var(--quote-bg);
+  border-radius: 0 6px 6px 0;
+  padding: 0.75rem 1rem;
+  margin: 1.1rem 0;
+}
+
+.content .screenshot-placeholder {
+  border: 1.5px dashed var(--kfsw-shot-border);
+  border-left: 4px dashed var(--kfsw-shot-border);
+  background-color: var(--kfsw-shot-bg);
+  border-radius: 6px;
+  padding: 0.75rem 1rem;
+  margin: 1.1rem 0;
+}
+
+.content .screenshot-placeholder > blockquote {
+  border: none;
+  background: transparent;
+  margin: 0;
+  padding: 0;
+}
+
+.content blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+/* Tables */
+.content table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.15rem 0;
+  border: 1px solid var(--table-border-color);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.content table th,
+.content table td {
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--table-border-color);
+  text-align: left;
+  vertical-align: top;
+}
+
+.content table thead th {
+  font-weight: 600;
+  background-color: var(--table-alternate-bg);
+}
+
+.content table tbody tr:nth-child(even) {
+  background-color: var(--table-alternate-bg);
+}
+
+/* Code Blocks */
+.content pre {
+  border-radius: 6px;
+  border: 1px solid var(--table-border-color);
+}
+
+.content code {
+  border-radius: 4px;
+}
+
+.content pre > code {
+  line-height: 1.48;
+}
+
+/* Landing page hero subtitle spacing */
+.kfsw-lead {
+  font-size: 1.08rem;
+  line-height: 1.6;
+  opacity: 0.94;
+}

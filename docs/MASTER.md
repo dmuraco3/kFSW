@@ -34,6 +34,12 @@
 
 ## 2. Changelog
 
+### 2026-12-23 — Public Documentation Site (`website/`)
+- Added the public `mdBook` documentation site in `website/` (`book.toml` with `navy` theme, search, and `site-url = "/kFSW/"`), targeting `https://dmuraco3.github.io/kFSW/`.
+- Authored 22 content pages (23 `.md` files including `SUMMARY.md`) under `website/src/` across Getting Started, In-Game Guide, Writing Flight Software (`kRust`), kRust API Reference, Tutorials, Advanced (`kWASM` ABI), and Roadmap.
+- Added `.github/workflows/pages.yml` (`mdBook v0.4.43` build and GitHub Pages deployment on `main` pushes touching `website/**` or the workflow, plus `workflow_dispatch`).
+- Added `website/SCREENSHOT_CHECKLIST.md` for planned `website/src/images/` screenshot assets.
+
 ### 2026-12-23 — Milestone 6 (`d5df724`)
 - Added `krust::task` (`std` and `no_std + alloc` cooperative `Executor`, drop-guarded TLS `with_cmd`/`with_tlm`, `wait_until`, `wait_for_duration`, `sleep_ut`/`sleep_met`, `join!`, `select!`, `TaskHandle::cancel`).
 - Added `FlashVolume` (512 KiB quota, `ConfigNode` Base64 persistence, path/Windows-reserved-name validation) and `IpcRouter` (64-msg / 16 KiB bounded FIFO queues, same-vessel wired + physics-range radio routing).

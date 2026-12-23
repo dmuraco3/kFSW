@@ -1,0 +1,23 @@
+[book]
+title = "kFSW — Kerbal Flight Software"
+authors = ["dmuraco3", "kFSW Contributors"]
+description = "Programmable onboard WebAssembly & Rust flight computer mod for Kerbal Space Program 1.12.5"
+language = "en"
+src = "src"
+
+[output.html]
+site-url = "/kFSW/"
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/dmuraco3/kFSW"
+edit-url-template = "https://github.com/dmuraco3/kFSW/edit/main/website/src/{path}"
+additional-css = ["theme/custom.css"]
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30

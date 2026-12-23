@@ -21,6 +21,9 @@ GameData/kFSW/Plugins/**/*.so
 GameData/kFSW/Plugins/**/*.dylib
 *.log
 
+# Docs Site Build Output
+website/book/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

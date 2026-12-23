@@ -1,0 +1,61 @@
+name: Deploy mdBook Docs to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "website/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      MDBOOK_VERSION: v0.4.43
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Install mdBook ${{ env.MDBOOK_VERSION }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          URL="https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/${ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${ARCHIVE}" "${URL}"
+          tar -xzf "${ARCHIVE}" -C "${RUNNER_TEMP}"
+          chmod +x "${RUNNER_TEMP}/mdbook"
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/mdbook" --version | grep -F "${MDBOOK_VERSION}"
+
+      - name: Build mdBook site
+        run: mdbook build website
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/book
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
