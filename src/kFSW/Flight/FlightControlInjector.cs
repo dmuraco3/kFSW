@@ -11,28 +11,56 @@ namespace kFSW.Flight
     /// </summary>
     public sealed class FlightControlInjector
     {
+        private readonly CookedSteeringController _cookedSteering = new CookedSteeringController();
         private ControlCommand _pending;
         private bool _hasPending;
+        private bool _cookedDirty;
         private bool _wasThrottleActive;
         private float _lastCommandedThrottle;
         private readonly List<Part> _stagePartsScratch = new List<Part>(32);
+
+        public double SteeringErrorRad => _cookedSteering.SteeringErrorRad;
 
         public FlightControlInjector()
         {
             TelemetryMath.ZeroCommandFailSafe(ref _pending);
         }
 
-        public void SetPendingCommand(ref ControlCommand cmd)
+        public void RefreshTorqueProviders(Vessel? vessel)
+        {
+            _cookedSteering.RefreshTorqueProviders(vessel);
+        }
+
+        public void ResetCookedSteering()
+        {
+            _cookedSteering.Reset();
+            _cookedDirty = false;
+        }
+
+        public void SetPendingCommand(ref ControlCommand cmd, Vessel? vessel = null)
         {
             _pending = cmd;
             TelemetryMath.SanitizeControlCommand(ref _pending);
             _hasPending = true;
+
+            if ((_pending.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0u)
+            {
+                _cookedDirty = true;
+                _cookedSteering.PreviewSteeringError(vessel, in _pending);
+            }
+            else
+            {
+                _cookedSteering.Reset();
+                _cookedDirty = false;
+            }
         }
 
         public void Release(Vessel? vessel, bool cutThrottleToZero)
         {
             TelemetryMath.ZeroCommandFailSafe(ref _pending);
             _hasPending = false;
+            _cookedSteering.Reset();
+            _cookedDirty = false;
 
             if (cutThrottleToZero)
             {
@@ -75,7 +103,8 @@ namespace kFSW.Flight
             }
 
             ActionGroupList? groups = vessel.ActionGroups;
-            bool overrideSas = (cmd.ModeFlags & (uint)ControlModeFlags.OverrideSas) != 0u;
+            bool cookedActive = (cmd.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0u;
+            bool overrideSas = cookedActive || (cmd.ModeFlags & (uint)ControlModeFlags.OverrideSas) != 0u;
             bool toggleMaskSetsSasOff = (cmd.ToggleMask & (uint)ToggleMask.Sas) != 0u &&
                                         (cmd.ToggleValues & (uint)ToggleMask.Sas) == 0u;
 
@@ -158,7 +187,9 @@ namespace kFSW.Flight
             }
 
             _pending.Throttle = 0f;
-            _pending.ModeFlags &= ~(uint)ControlModeFlags.Throttle;
+            _pending.ModeFlags &= ~(uint)(ControlModeFlags.Throttle | ControlModeFlags.CookedSteering | ControlModeFlags.RawAttitude);
+            _cookedSteering.Reset();
+            _cookedDirty = false;
             _lastCommandedThrottle = 0f;
             _wasThrottleActive = false;
 
@@ -193,7 +224,29 @@ namespace kFSW.Flight
 
             ControlModeFlags mode = (ControlModeFlags)_pending.ModeFlags;
 
-            if ((mode & ControlModeFlags.RawAttitude) != 0)
+            if ((mode & ControlModeFlags.CookedSteering) != 0)
+            {
+                // Auto-disable stock SAS if re-enabled mid-tick to avoid dual-controller oscillation.
+                if (vessel.ActionGroups != null && vessel.ActionGroups[KSPActionGroup.SAS])
+                {
+                    vessel.ActionGroups.SetGroup(KSPActionGroup.SAS, false);
+                }
+
+                if (_cookedDirty)
+                {
+                    _cookedSteering.Step(
+                        vessel,
+                        in _pending,
+                        TelemetryMath.SafeDouble(TimeWarp.fixedDeltaTime),
+                        out _,
+                        out _,
+                        out _);
+                    _cookedDirty = false;
+                }
+
+                _cookedSteering.ApplyCached(state);
+            }
+            else if ((mode & ControlModeFlags.RawAttitude) != 0)
             {
                 state.pitch = _pending.Pitch;
                 state.yaw = _pending.Yaw;

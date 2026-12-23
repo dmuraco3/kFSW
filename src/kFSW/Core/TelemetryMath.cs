@@ -59,6 +59,21 @@ namespace kFSW.Core
         }
 
         /// <summary>
+        /// Converts a vector from KSP 1.12.5 Unity Y-up world space <c>(x, y, z)</c> into KSP's
+        /// right-handed Z-up <c>orbit.pos</c>/<c>orbit.vel</c> frame <c>(x, z, y)</c> (<c>.xzy</c>).
+        /// </summary>
+        /// <remarks>
+        /// Verified against KSP 1.12.5 <c>OrbitDriver.TrackRigidbody</c> -&gt; <c>Orbit.UpdateFromStateVectors</c>
+        /// -&gt; <c>Orbit.UpdateFromFixedVectors</c>, where <c>Planetarium.Zup.LocalToWorld</c> and
+        /// <c>Planetarium.Zup.WorldToLocal</c> cancel so <c>orbit.pos</c> and <c>orbit.vel</c> equal
+        /// <c>(worldVec).xzy</c> at all altitudes (both below and above <c>inverseRotThresholdAltitude</c>).
+        /// </remarks>
+        public static Vec3d ConvertUnityWorldToEci(double x, double y, double z)
+        {
+            return new Vec3d(SafeDouble(x), SafeDouble(z), SafeDouble(y));
+        }
+
+        /// <summary>
         /// Converts KSP's left-handed <c>vessel.angularVelocity</c> <c>(pitch_x, roll_y, yaw_z)</c>
         /// into right-handed VesselBody FRD angular velocity <c>(roll_x, pitch_y, yaw_z)</c> rad/s.
         /// Matches <c>docs/ARCHITECTURE.md</c> §5: <c>(-wy, -wx, -wz)</c>.
@@ -218,7 +233,37 @@ namespace kFSW.Core
             cmd.WheelSteer = ClampFinite(cmd.WheelSteer, -1f, 1f);
 
             float stoppingTime = SafeFloat(cmd.CookedMaxStoppingTime);
-            cmd.CookedMaxStoppingTime = stoppingTime < 0f ? 0f : stoppingTime;
+            if (stoppingTime <= 0f)
+            {
+                cmd.CookedMaxStoppingTime = 0f;
+            }
+            else if (stoppingTime > 20f)
+            {
+                cmd.CookedMaxStoppingTime = 20f;
+            }
+            else
+            {
+                cmd.CookedMaxStoppingTime = stoppingTime;
+            }
+
+            if (IsFinite(cmd.CookedTargetEci.X) &&
+                IsFinite(cmd.CookedTargetEci.Y) &&
+                IsFinite(cmd.CookedTargetEci.Z) &&
+                IsFinite(cmd.CookedTargetEci.W))
+            {
+                double qNormSq = (cmd.CookedTargetEci.X * cmd.CookedTargetEci.X) +
+                                 (cmd.CookedTargetEci.Y * cmd.CookedTargetEci.Y) +
+                                 (cmd.CookedTargetEci.Z * cmd.CookedTargetEci.Z) +
+                                 (cmd.CookedTargetEci.W * cmd.CookedTargetEci.W);
+                if (!IsFinite(qNormSq) || qNormSq <= 1e-24)
+                {
+                    cmd.CookedTargetEci = Quatd.Identity;
+                }
+            }
+            else
+            {
+                cmd.CookedTargetEci = Quatd.Identity;
+            }
 
             if (cmd.SasMode > (uint)SasMode.Maneuver)
             {

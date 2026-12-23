@@ -608,6 +608,127 @@ fn safe_clamp(val: f64, min: f64, max: f64) -> f64 {
     v.clamp(lo, hi)
 }
 
+/// Minimum speed threshold (m/s) before velocity-derived steering directions fall back to local up.
+pub const MIN_STEERING_SPEED_MPS: f64 = 1.0;
+
+/// Returns the local vertical-up unit vector in `BodyInertial` (ECI), falling back to `+Z`.
+#[inline]
+pub fn vertical_up_eci(tlm: &TelemetryFrame) -> Vec3d {
+    tlm.pos_eci.normalized_or(Vec3d::UNIT_Z)
+}
+
+/// Returns the surface-relative prograde unit vector in `BodyInertial` (ECI),
+/// falling back to local vertical-up when `|vel_srf| < 1.0 m/s` or non-finite.
+#[inline]
+pub fn srf_prograde_eci(tlm: &TelemetryFrame) -> Vec3d {
+    unit_vel_or_up(tlm.vel_srf, tlm)
+}
+
+/// Returns the surface-relative retrograde unit vector in `BodyInertial` (ECI),
+/// falling back to local vertical-up when `|vel_srf| < 1.0 m/s` or non-finite.
+#[inline]
+pub fn srf_retrograde_eci(tlm: &TelemetryFrame) -> Vec3d {
+    let speed = tlm.vel_srf.norm();
+    if speed.is_finite() && speed >= MIN_STEERING_SPEED_MPS {
+        -(tlm.vel_srf / speed)
+    } else {
+        vertical_up_eci(tlm)
+    }
+}
+
+/// Returns the orbital prograde unit vector in `BodyInertial` (ECI),
+/// falling back to local vertical-up when `|vel_eci| < 1.0 m/s` or non-finite.
+#[inline]
+pub fn orb_prograde_eci(tlm: &TelemetryFrame) -> Vec3d {
+    unit_vel_or_up(tlm.vel_eci, tlm)
+}
+
+/// Returns the orbital retrograde unit vector in `BodyInertial` (ECI),
+/// falling back to local vertical-up when `|vel_eci| < 1.0 m/s` or non-finite.
+#[inline]
+pub fn orb_retrograde_eci(tlm: &TelemetryFrame) -> Vec3d {
+    let speed = tlm.vel_eci.norm();
+    if speed.is_finite() && speed >= MIN_STEERING_SPEED_MPS {
+        -(tlm.vel_eci / speed)
+    } else {
+        vertical_up_eci(tlm)
+    }
+}
+
+/// Returns the orbital normal unit vector (`pos_eci × vel_eci`, normalized) in ECI,
+/// falling back to `+Z` if angular momentum is degenerate (e.g. vertical trajectory on pad).
+#[inline]
+pub fn orb_normal_eci(tlm: &TelemetryFrame) -> Vec3d {
+    if let Some(h) = angular_momentum_eci(tlm) {
+        h.normalized_or(Vec3d::UNIT_Z)
+    } else {
+        Vec3d::UNIT_Z
+    }
+}
+
+/// Returns the orbital antinormal unit vector (`-(pos_eci × vel_eci)`, normalized) in ECI.
+#[inline]
+pub fn orb_antinormal_eci(tlm: &TelemetryFrame) -> Vec3d {
+    -orb_normal_eci(tlm)
+}
+
+/// Returns the orbital radial-out unit vector (`vel_eci × (pos_eci × vel_eci)`, normalized) in ECI,
+/// perpendicular to orbital velocity in the orbital plane and pointing outward.
+/// Falls back to local vertical-up when angular momentum is degenerate.
+#[inline]
+pub fn orb_radial_out_eci(tlm: &TelemetryFrame) -> Vec3d {
+    if let Some(h) = angular_momentum_eci(tlm) {
+        tlm.vel_eci.cross(h).normalized_or(vertical_up_eci(tlm))
+    } else {
+        vertical_up_eci(tlm)
+    }
+}
+
+/// Returns the orbital radial-in unit vector (`-orb_radial_out_eci`) in ECI.
+/// Falls back to `-vertical_up_eci` when angular momentum is degenerate.
+#[inline]
+pub fn orb_radial_in_eci(tlm: &TelemetryFrame) -> Vec3d {
+    -orb_radial_out_eci(tlm)
+}
+
+#[inline]
+fn unit_vel_or_up(vel: Vec3d, tlm: &TelemetryFrame) -> Vec3d {
+    let speed = vel.norm();
+    if speed.is_finite() && speed >= MIN_STEERING_SPEED_MPS {
+        vel / speed
+    } else {
+        vertical_up_eci(tlm)
+    }
+}
+
+#[inline]
+fn angular_momentum_eci(tlm: &TelemetryFrame) -> Option<Vec3d> {
+    let r = tlm.pos_eci;
+    let v = tlm.vel_eci;
+    if !r.x.is_finite()
+        || !r.y.is_finite()
+        || !r.z.is_finite()
+        || !v.x.is_finite()
+        || !v.y.is_finite()
+        || !v.z.is_finite()
+    {
+        return None;
+    }
+    let r_sq = r.norm_sq();
+    let v_sq = v.norm_sq();
+    if !r_sq.is_finite() || !v_sq.is_finite() || r_sq <= 1e-12 || v_sq < MIN_STEERING_SPEED_MPS * MIN_STEERING_SPEED_MPS {
+        return None;
+    }
+    let h = r.cross(v);
+    let h_sq = h.norm_sq();
+    // Scale-invariant collinearity check: require sin(angle(r, v)) > 1e-3.
+    if h_sq.is_finite() && h_sq > 1e-6 * r_sq * v_sq {
+        Some(h)
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn ordered_limits(a: f64, b: f64) -> (f64, f64) {
     let a = sanitize_f64(a);

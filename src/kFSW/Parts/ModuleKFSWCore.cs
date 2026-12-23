@@ -539,6 +539,7 @@ namespace kFSW.Parts
             _wasPacked = isPacked;
             if (isPacked)
             {
+                _injector.ResetCookedSteering();
                 return;
             }
 
@@ -563,8 +564,18 @@ namespace kFSW.Parts
             {
                 bool resumedFromWarp = _resumedFromWarpPending;
                 _resumedFromWarpPending = false;
+                if (resumedFromWarp)
+                {
+                    _injector.ResetCookedSteering();
+                }
 
-                _sampler.Sample(vessel, _tickCount, HasControlAuthority, resumedFromWarp, ref _lastTelemetry);
+                _sampler.Sample(
+                    vessel,
+                    _tickCount,
+                    HasControlAuthority,
+                    resumedFromWarp,
+                    ref _lastTelemetry,
+                    _injector.SteeringErrorRad);
                 TelemetryMath.ZeroCommandFailSafe(ref _command);
 
                 KwasmStatus status = _instance.Tick(ref _lastTelemetry, ref _command, _fuelBudget, out ulong fuelUsed);
@@ -581,7 +592,7 @@ namespace kFSW.Parts
                     TelemetryMath.SanitizeControlCommand(ref _command);
                     if (HasControlAuthority)
                     {
-                        _injector.SetPendingCommand(ref _command);
+                        _injector.SetPendingCommand(ref _command, vessel);
                         _injector.ApplyDiscreteActions(vessel, ref _command);
                     }
                     else
@@ -1570,6 +1581,7 @@ namespace kFSW.Parts
                 if (target != null)
                 {
                     _sampler.RefreshCaches(target);
+                    _injector.RefreshTorqueProviders(target);
                 }
 
                 return;
@@ -1587,6 +1599,7 @@ namespace kFSW.Parts
                 _boundVessel.OnFlyByWire += OnFlyByWire;
                 _wasPacked = _boundVessel.packed;
                 _sampler.RefreshCaches(_boundVessel);
+                _injector.RefreshTorqueProviders(_boundVessel);
             }
         }
 
@@ -1637,6 +1650,7 @@ namespace kFSW.Parts
             else if (affectedVessel == vessel)
             {
                 _sampler.RefreshCaches(vessel);
+                _injector.RefreshTorqueProviders(vessel);
                 KFSWExecutive.Instance?.RecomputeControlAuthority(vessel);
             }
         }

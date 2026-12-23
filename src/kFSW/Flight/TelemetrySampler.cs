@@ -73,7 +73,8 @@ namespace kFSW.Flight
             uint tickCount,
             bool hasControlAuth,
             bool resumedFromWarp,
-            ref TelemetryFrame frame)
+            ref TelemetryFrame frame,
+            double steeringErrorRad = 0.0)
         {
             frame = default;
             frame.StructSize = TelemetryFrame.ExpectedSize;
@@ -251,7 +252,8 @@ namespace kFSW.Flight
 
             frame.Flags = flags;
             frame.ActionGroups = actionGroups;
-            frame.SteeringErrorRad = 0.0;
+            double safeSteerErr = TelemetryMath.SafeDouble(steeringErrorRad);
+            frame.SteeringErrorRad = safeSteerErr > 0.0 ? safeSteerErr : 0.0;
         }
 
         private void EnsureElectricChargeId()
@@ -275,22 +277,14 @@ namespace kFSW.Flight
             }
         }
 
-        private static Vec3d ToEci(Vector3 v)
+        internal static Vec3d ToEci(Vector3 v)
         {
-            Vector3d local = Planetarium.Zup.WorldToLocal(new Vector3d(v.x, v.y, v.z));
-            return new Vec3d(
-                TelemetryMath.SafeDouble(local.x),
-                TelemetryMath.SafeDouble(local.z),
-                TelemetryMath.SafeDouble(local.y));
+            return TelemetryMath.ConvertUnityWorldToEci(v.x, v.y, v.z);
         }
 
         private static Vec3d ToEci(Vector3d v)
         {
-            Vector3d local = Planetarium.Zup.WorldToLocal(v);
-            return new Vec3d(
-                TelemetryMath.SafeDouble(local.x),
-                TelemetryMath.SafeDouble(local.z),
-                TelemetryMath.SafeDouble(local.y));
+            return TelemetryMath.ConvertUnityWorldToEci(v.x, v.y, v.z);
         }
 
         private static uint MapTargetType(object? target)

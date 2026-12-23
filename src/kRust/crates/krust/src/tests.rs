@@ -598,3 +598,109 @@ fn context_buffers_truncate_utf8_and_cap_properly() {
     write!(&mut short_buf, "ok {}", 42).unwrap();
     assert_eq!(short_buf.as_bytes(), b"ok 42");
 }
+
+#[test]
+fn steering_helpers_match_eci_frame_and_fallbacks() {
+    // Circular equatorial orbit at lon=0: pos=(R,0,0) (up=+X), vel=(0,V,0) (east=+Y).
+    let mut tlm = TelemetryFrame::new();
+    tlm.pos_eci = Vec3d::new(685_000.0, 0.0, 0.0);
+    tlm.vel_eci = Vec3d::new(0.0, 2_270.0, 0.0);
+    tlm.vel_srf = Vec3d::new(0.0, 2_095.0, 0.0);
+
+    let mut cmd = ControlCommand::new();
+    cmd.steer_orb_prograde(&tlm);
+    assert!(cmd.mode_flags.contains(ModeFlags::COOKED_STEERING));
+    assert!(!cmd.cooked_flags.contains(CookedFlags::LOCK_ROLL));
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_Y, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_orb_retrograde(&tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), -Vec3d::UNIT_Y, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_srf_prograde(&tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_Y, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_srf_retrograde(&tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), -Vec3d::UNIT_Y, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_normal(&tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_Z, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_antinormal(&tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), -Vec3d::UNIT_Z, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_radial_out(&tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_X, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_radial_in(&tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), -Vec3d::UNIT_X, EPS);
+
+    // Elliptical ascending orbit: radial_out stays orthogonal to velocity and points outward (dot r > 0).
+    let mut ellip = TelemetryFrame::new();
+    ellip.pos_eci = Vec3d::new(685_000.0, 0.0, 0.0);
+    ellip.vel_eci = Vec3d::new(300.0, 2_200.0, 0.0);
+    let r_out = crate::math::orb_radial_out_eci(&ellip);
+    assert!(r_out.dot(ellip.vel_eci).abs() < 1e-9);
+    assert!(r_out.dot(ellip.pos_eci) > 0.0);
+    assert_vec_near(r_out, -crate::math::orb_radial_in_eci(&ellip), EPS);
+
+    // Arbitrary vector steering (roll-free) and degenerate zero/NaN fallback to local up.
+    let target_dir = Vec3d::new(1.0, 1.0, 1.0).normalized();
+    cmd = ControlCommand::new();
+    cmd.steer_vector_eci(target_dir, &tlm);
+    assert!(!cmd.cooked_flags.contains(CookedFlags::LOCK_ROLL));
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), target_dir, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_vector_eci(Vec3d::new(f64::NAN, 0.0, 0.0), &tlm);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_X, EPS);
+
+    // Launchpad fallback when |vel_srf| < 1.0 m/s and |vel_eci| < 1.0 m/s: vertical-up (+X).
+    let mut pad = TelemetryFrame::new();
+    pad.pos_eci = Vec3d::new(600_070.0, 0.0, 0.0);
+    pad.vel_srf = Vec3d::new(0.2, 0.3, 0.0);
+    pad.vel_eci = Vec3d::new(0.0, 0.5, 0.0);
+    for steer in [
+        ControlCommand::steer_srf_prograde,
+        ControlCommand::steer_srf_retrograde,
+        ControlCommand::steer_orb_prograde,
+        ControlCommand::steer_orb_retrograde,
+        ControlCommand::steer_radial_out,
+    ] {
+        cmd = ControlCommand::new();
+        steer(&mut cmd, &pad);
+        assert!(cmd.mode_flags.contains(ModeFlags::COOKED_STEERING));
+        assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_X, EPS);
+    }
+
+    // Degenerate radial_in falls back to local down (-X).
+    cmd = ControlCommand::new();
+    cmd.steer_radial_in(&pad);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), -Vec3d::UNIT_X, EPS);
+
+    // Heading/pitch (roll-free) vs heading/pitch/roll (roll-locked) vs steer_direction_eci.
+    cmd = ControlCommand::new();
+    cmd.steer_heading_pitch(FRAC_PI_2, 0.0, &tlm);
+    assert!(!cmd.cooked_flags.contains(CookedFlags::LOCK_ROLL));
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_Y, EPS);
+
+    cmd = ControlCommand::new();
+    cmd.steer_heading_pitch_roll(0.0, 0.0, FRAC_PI_2, &tlm);
+    assert!(cmd.cooked_flags.contains(CookedFlags::LOCK_ROLL));
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_X), Vec3d::UNIT_Z, EPS);
+    assert_vec_near(cmd.cooked_target_eci.rotate_vec(Vec3d::UNIT_Y), -Vec3d::UNIT_X, EPS);
+
+    cmd = ControlCommand::new();
+    let custom_q = Quatd::from_axis_angle(Vec3d::UNIT_Y, 0.7);
+    cmd.steer_direction_eci(custom_q, true, 3.5);
+    assert!(cmd.mode_flags.contains(ModeFlags::COOKED_STEERING));
+    assert!(cmd.cooked_flags.contains(CookedFlags::LOCK_ROLL));
+    assert_eq!(cmd.cooked_max_stopping_time, 3.5);
+    assert!((cmd.cooked_target_eci.angular_error_rad(custom_q)) < EPS);
+}

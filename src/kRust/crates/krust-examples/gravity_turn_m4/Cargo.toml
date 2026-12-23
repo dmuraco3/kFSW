@@ -1,0 +1,17 @@
+[package]
+name = "gravity-turn-m4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hands-free Kerbin gravity-turn and circularization example using kFSW cooked steering (M4)"
+
+[lib]
+name = "gravity_turn_m4"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+krust.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

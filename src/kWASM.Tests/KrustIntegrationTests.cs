@@ -587,5 +587,114 @@ namespace kWASM.Tests
             Assert.Equal(0.0f, cmd.Throttle);
             Assert.Contains("phase=Orbit", SendCommand(orbitInstance, "mission_status"));
         }
+
+        [Fact]
+        public void GravityTurnM4_WasmSizeManifestMissionAndSaveRestore()
+        {
+            byte[] wasm = TestFixtures.LoadWasm("gravity_turn_m4.wasm");
+            Assert.True(wasm.Length < 512 * 1024, $"gravity_turn_m4.wasm exceeded 512 KiB: {wasm.Length} B");
+
+            using var engine = TestFixtures.CreateEngine();
+            using var module = engine.CompileModule(wasm);
+            var dispatcher = new RecordingDispatcher();
+            using var instance = engine.Instantiate(module, dispatcher);
+
+            Assert.Equal(KwasmStatus.Ok, instance.Init(KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains(dispatcher.Logs, entry => entry.Message.Contains("GravityTurnM4 ready", StringComparison.Ordinal));
+
+            byte[] manifestBuf = new byte[KwasmAbiConstants.ScratchSize];
+            int manifestLen = instance.GetCommandManifest(manifestBuf, KwasmAbiConstants.DefaultFuelBudget);
+            Assert.True(manifestLen > 0);
+            List<string> names = CommandProcessor.ExtractManifestCommandNames(Encoding.UTF8.GetString(manifestBuf, 0, manifestLen));
+            Assert.Contains("set_ap", names);
+            Assert.Contains("set_stopping_time", names);
+            Assert.Contains("mission_status", names);
+
+            Assert.StartsWith("OK:", SendCommand(instance, "set_ap 95 5"), StringComparison.Ordinal);
+            Assert.StartsWith("OK:", SendCommand(instance, "set_stopping_time 1.5"), StringComparison.Ordinal);
+
+            // Prelaunch -> VerticalAscent
+            TelemetryFrame tlm = MakeTelemetry(70.0, Situation.Prelaunch, 0u);
+            ControlCommand cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.True((cmd.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0);
+            Assert.Equal((uint)SasMode.Unchanged, cmd.SasMode);
+            Assert.Equal(1.5f, cmd.CookedMaxStoppingTime);
+            Assert.Equal(1.0f, cmd.Throttle);
+            Assert.True((cmd.DiscreteTriggers & (uint)DiscreteTriggers.Stage) != 0);
+
+            // VerticalAscent -> GravityTurn
+            tlm = MakeTelemetry(500.0, Situation.Flying, 1u);
+            tlm.VelSrf = new Vec3d(75.0, 0.0, 0.0);
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains("phase=GravityTurn", SendCommand(instance, "mission_status"));
+
+            // MECO -> CoastToAp
+            tlm = MakeTelemetry(55_000.0, Situation.SubOrbital, 2u);
+            tlm.Apoapsis = 96_000.0;
+            tlm.TimeToAp = 45.0;
+            tlm.Eccentricity = 0.4;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, instance.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.Contains("phase=CoastToAp", SendCommand(instance, "mission_status"));
+
+            // Save/restore into fresh instance preserves state.
+            byte[] stateBuf = new byte[KwasmAbiConstants.ScratchSize];
+            int savedLen = instance.SaveState(stateBuf, out uint schemaVer, KwasmAbiConstants.EmergencyFuelBudget);
+            Assert.True(savedLen > 0);
+            using var restored = engine.Instantiate(module, new RecordingDispatcher());
+            Assert.Equal(KwasmStatus.Ok, restored.LoadState(stateBuf, savedLen, schemaVer, KwasmAbiConstants.EmergencyFuelBudget));
+            string restoredStatus = SendCommand(restored, "mission_status");
+            Assert.Contains("phase=CoastToAp", restoredStatus);
+            Assert.Contains("ap_km=95.0", restoredStatus);
+            Assert.Contains("inc_deg=5.0", restoredStatus);
+            Assert.Contains("stop_s=1.50", restoredStatus);
+
+            // Circularize alignment gate holds throttle at zero until aligned.
+            tlm = MakeTelemetry(85_000.0, Situation.SubOrbital, 3u);
+            tlm.VelEci = new Vec3d(0.0, 2_100.0, 0.0);
+            tlm.Apoapsis = 96_000.0;
+            tlm.Periapsis = 30_000.0;
+            tlm.TimeToAp = 10.0;
+            tlm.Eccentricity = 0.3;
+            tlm.SteeringErrorRad = 0.5; // > 15 deg
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, restored.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Contains("phase=Circularize", SendCommand(restored, "mission_status"));
+            tlm.TickCount = 4u;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, restored.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.True((cmd.ModeFlags & (uint)ControlModeFlags.CookedSteering) != 0);
+
+            // Aligned -> full burn -> reach orbit -> release.
+            tlm.TickCount = 5u;
+            tlm.SteeringErrorRad = 0.02;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, restored.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(1.0f, cmd.Throttle);
+
+            tlm.TickCount = 6u;
+            tlm.Periapsis = 94_000.0;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, restored.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.Contains("phase=Orbit", SendCommand(restored, "mission_status"));
+
+            // Hyperbolic overshoot (ecc >= 1.0, negative ApA) in Circularize must cut throttle immediately.
+            using var hyp = engine.Instantiate(module, new RecordingDispatcher());
+            byte[] circJson = Encoding.UTF8.GetBytes("{\"phase\":\"Circularize\",\"target_ap_m\":85000.0}");
+            Assert.Equal(KwasmStatus.Ok, hyp.LoadState(circJson, circJson.Length, 1u, KwasmAbiConstants.EmergencyFuelBudget));
+            tlm = MakeTelemetry(90_000.0, Situation.Escaping, 0u);
+            tlm.Apoapsis = -400_000.0;
+            tlm.Periapsis = 65_000.0;
+            tlm.Eccentricity = 1.08;
+            cmd = ControlCommand.Create();
+            Assert.Equal(KwasmStatus.Ok, hyp.Tick(ref tlm, ref cmd, KwasmAbiConstants.DefaultFuelBudget, out _));
+            Assert.Equal(0.0f, cmd.Throttle);
+            Assert.Contains("phase=Orbit", SendCommand(hyp, "mission_status"));
+        }
     }
 }

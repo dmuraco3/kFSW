@@ -5,6 +5,7 @@ members = [
     "crates/krust-macros",
     "crates/krust",
     "crates/krust-examples",
+    "crates/krust-examples/gravity_turn_m4",
 ]
 
 [workspace.package]

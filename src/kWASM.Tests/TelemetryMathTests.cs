@@ -291,5 +291,36 @@ namespace kWASM.Tests
             Assert.Equal((uint)SasMode.Maneuver, cmd.SasMode);
             Assert.Equal(0f, cmd.CookedMaxStoppingTime);
         }
+
+        [Fact]
+        public void ConvertUnityWorldToEciMatchesOrbitXzyAndPreservesLaunchpadOrientation()
+        {
+            // Unity Y-up world: lon 0 = (1,0,0), lon 90E = (0,0,1), North Pole = (0,1,0).
+            AssertVec3Near(new Vec3d(1, 0, 0), TelemetryMath.ConvertUnityWorldToEci(1, 0, 0), 0.0);
+            AssertVec3Near(new Vec3d(0, 1, 0), TelemetryMath.ConvertUnityWorldToEci(0, 0, 1), 0.0);
+            AssertVec3Near(new Vec3d(0, 0, 1), TelemetryMath.ConvertUnityWorldToEci(0, 1, 0), 0.0);
+            AssertVec3Near(new Vec3d(0, 0, 0), TelemetryMath.ConvertUnityWorldToEci(double.NaN, double.PositiveInfinity, double.NegativeInfinity), 0.0);
+
+            // Upright rocket on equator at lon = 0: Ref.up = (1,0,0), Ref.right = (0,0,1) (East), Ref.forward = (0,1,0) (North).
+            // Matches orbit.pos.normalized = (1,0,0) with zero attitude error (unlike old WorldToLocal(v).xzy).
+            Vec3d c0 = TelemetryMath.ConvertUnityWorldToEci(1, 0, 0);
+            Vec3d c1 = TelemetryMath.ConvertUnityWorldToEci(0, 0, 1);
+            Vec3d c2 = TelemetryMath.ConvertUnityWorldToEci(0, 1, 0);
+            Quatd attitude = TelemetryMath.QuatFromBasis(c0, c1, c2);
+            AssertVec3Near(new Vec3d(1, 0, 0), TelemetryMath.RotateByQuat(attitude, new Vec3d(1, 0, 0)));
+            AssertVec3Near(new Vec3d(0, 1, 0), TelemetryMath.RotateByQuat(attitude, new Vec3d(0, 1, 0)));
+            AssertVec3Near(new Vec3d(0, 0, 1), TelemetryMath.RotateByQuat(attitude, new Vec3d(0, 0, 1)));
+
+            // Verify pitching 64 deg above horizon heading East (90 deg) points nose East (+Y > 0), never West (-Y).
+            double pitchRad = TelemetryMath.DegreesToRadians(64.0);
+            Vec3d targetNose = new Vec3d(Math.Sin(pitchRad), Math.Cos(pitchRad), 0.0);
+            Vec3d targetStbd = new Vec3d(0.0, 0.0, -1.0);
+            Vec3d targetVent = new Vec3d(-Math.Cos(pitchRad), Math.Sin(pitchRad), 0.0);
+            Quatd target = TelemetryMath.QuatFromBasis(targetNose, targetStbd, targetVent);
+            AttitudeErrorResult err = CookedSteeringMath.ComputeAttitudeErrorFrd(attitude, target, lockRoll: false);
+            Assert.Equal(TelemetryMath.DegreesToRadians(26.0), err.SteeringErrorRad, 10);
+            Assert.True(err.ErrorFrd.Z > 0.0, "Heading East from vertical must command positive yaw (+Z FRD / starboard).");
+            Assert.True(Math.Abs(err.ErrorFrd.Y) < 1e-10);
+        }
     }
 }

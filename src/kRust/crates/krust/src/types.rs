@@ -6,7 +6,10 @@ use krust_sys::{
     CMD_SIZE, TLM_SIZE,
 };
 
-use crate::math::{Quatd, Vec3d};
+use crate::math::{
+    orb_antinormal_eci, orb_normal_eci, orb_prograde_eci, orb_radial_in_eci, orb_radial_out_eci,
+    orb_retrograde_eci, srf_prograde_eci, srf_retrograde_eci, vertical_up_eci, Quatd, Vec3d,
+};
 
 #[inline]
 fn clamp_finite_f32(value: f32, min: f32, max: f32) -> f32 {
@@ -262,6 +265,18 @@ impl ControlCommand {
         self.cooked_flags.set(CookedFlags::LOCK_ROLL, lock_roll);
     }
 
+    /// Enables host cooked steering targeting `target_eci` with explicit roll-lock and stopping time
+    /// (`0.0` = host default `2.0 s`).
+    #[inline]
+    pub fn steer_direction_eci(
+        &mut self,
+        target_quat: Quatd,
+        lock_roll: bool,
+        max_stopping_time_s: f32,
+    ) {
+        self.set_cooked_steering_with_options(target_quat, max_stopping_time_s, lock_roll);
+    }
+
     /// Convenience helper targeting a local topocentric heading and pitch (radians, roll-free).
     #[inline]
     pub fn steer_heading_pitch(&mut self, heading_rad: f64, pitch_rad: f64, tlm: &TelemetryFrame) {
@@ -273,12 +288,81 @@ impl ControlCommand {
         ));
     }
 
-    /// Convenience helper aligning vessel nose with orbital prograde (`tlm.vel_eci`).
+    /// Convenience helper targeting a local topocentric heading, pitch, and roll (radians, roll-locked).
+    #[inline]
+    pub fn steer_heading_pitch_roll(
+        &mut self,
+        heading_rad: f64,
+        pitch_rad: f64,
+        roll_rad: f64,
+        tlm: &TelemetryFrame,
+    ) {
+        self.steer_direction_eci(
+            Quatd::from_heading_pitch_roll(heading_rad, pitch_rad, roll_rad, tlm),
+            true,
+            0.0,
+        );
+    }
+
+    /// Aligns vessel nose (`+X_body`) along any arbitrary ECI direction vector (roll-free).
+    /// Falls back to local vertical-up if `dir_eci` is zero or non-finite.
+    #[inline]
+    pub fn steer_vector_eci(&mut self, dir_eci: Vec3d, tlm: &TelemetryFrame) {
+        let up = vertical_up_eci(tlm);
+        let dir = dir_eci.normalized_or(up);
+        self.set_cooked_steering(Quatd::from_look_dir(dir, up));
+    }
+
+    /// Aligns vessel nose with surface prograde (`tlm.vel_srf`, roll-free).
+    /// Falls back to local vertical-up when `|vel_srf| < 1.0 m/s`.
+    #[inline]
+    pub fn steer_srf_prograde(&mut self, tlm: &TelemetryFrame) {
+        self.steer_vector_eci(srf_prograde_eci(tlm), tlm);
+    }
+
+    /// Aligns vessel nose with surface retrograde (`-tlm.vel_srf`, roll-free).
+    /// Falls back to local vertical-up when `|vel_srf| < 1.0 m/s`.
+    #[inline]
+    pub fn steer_srf_retrograde(&mut self, tlm: &TelemetryFrame) {
+        self.steer_vector_eci(srf_retrograde_eci(tlm), tlm);
+    }
+
+    /// Aligns vessel nose with orbital prograde (`tlm.vel_eci`, roll-free).
+    /// Falls back to local vertical-up when `|vel_eci| < 1.0 m/s`.
     #[inline]
     pub fn steer_orb_prograde(&mut self, tlm: &TelemetryFrame) {
-        if tlm.vel_eci.norm_sq() > 1e-12 {
-            self.set_cooked_steering(Quatd::from_look_dir(tlm.vel_eci, tlm.pos_eci));
-        }
+        self.steer_vector_eci(orb_prograde_eci(tlm), tlm);
+    }
+
+    /// Aligns vessel nose with orbital retrograde (`-tlm.vel_eci`, roll-free).
+    /// Falls back to local vertical-up when `|vel_eci| < 1.0 m/s`.
+    #[inline]
+    pub fn steer_orb_retrograde(&mut self, tlm: &TelemetryFrame) {
+        self.steer_vector_eci(orb_retrograde_eci(tlm), tlm);
+    }
+
+    /// Aligns vessel nose with orbital normal (`pos_eci × vel_eci`, roll-free).
+    #[inline]
+    pub fn steer_normal(&mut self, tlm: &TelemetryFrame) {
+        self.steer_vector_eci(orb_normal_eci(tlm), tlm);
+    }
+
+    /// Aligns vessel nose with orbital antinormal (`-(pos_eci × vel_eci)`, roll-free).
+    #[inline]
+    pub fn steer_antinormal(&mut self, tlm: &TelemetryFrame) {
+        self.steer_vector_eci(orb_antinormal_eci(tlm), tlm);
+    }
+
+    /// Aligns vessel nose with orbital radial-out (`vel_eci × (pos_eci × vel_eci)`, roll-free).
+    #[inline]
+    pub fn steer_radial_out(&mut self, tlm: &TelemetryFrame) {
+        self.steer_vector_eci(orb_radial_out_eci(tlm), tlm);
+    }
+
+    /// Aligns vessel nose with orbital radial-in (`-(vel_eci × (pos_eci × vel_eci))`, roll-free).
+    #[inline]
+    pub fn steer_radial_in(&mut self, tlm: &TelemetryFrame) {
+        self.steer_vector_eci(orb_radial_in_eci(tlm), tlm);
     }
 
     /// Fires the next stage once.
