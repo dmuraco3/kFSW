@@ -1,11 +1,14 @@
 //! Host facade (`FlightContext`) and native test mock (`MockFlightContext`).
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Display, Write};
 use core::ops::{Deref, DerefMut};
+
+use krust_sys::AbiError;
 
 use crate::fs_ipc::{validate_and_normalize_path, IpcMessage, Volume};
 
@@ -207,6 +210,8 @@ pub(crate) fn wasm_log_stack_only(level: u32, msg: impl Display) {
     });
 }
 
+type AddonHandler = Box<dyn Fn(u32, &[u8], &mut [u8]) -> Result<usize, AbiError>>;
+
 #[derive(Default)]
 pub(crate) struct MockState {
     logs: Vec<LogEntry>,
@@ -220,6 +225,7 @@ pub(crate) struct MockState {
     pub(crate) archive_files: BTreeMap<String, Vec<u8>>,
     pub(crate) ipc_inbox: VecDeque<IpcMessage>,
     pub(crate) ipc_outbox: Vec<(String, u32, Vec<u8>)>,
+    pub(crate) addon_handlers: BTreeMap<u32, AddonHandler>,
 }
 
 pub(crate) enum ContextBackend {
@@ -358,6 +364,55 @@ impl FlightContext {
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm => unsafe { krust_sys::host_fuel_remaining() },
             ContextBackend::Mock(state) => state.cycles_remaining,
+        }
+    }
+
+    /// Invokes a host-registered C# addon bridge endpoint (`docs/KWASM_ABI.md` §5.8).
+    ///
+    /// Passes `input` bytes to `(addon_id, op_id)` and writes any response bytes into `out`,
+    /// returning the number of bytes written.
+    pub fn addon_call(
+        &self,
+        addon_id: u32,
+        op_id: u32,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, AbiError> {
+        match &self.backend {
+            #[cfg(target_arch = "wasm32")]
+            ContextBackend::Wasm => {
+                let in_len = u32::try_from(input.len()).map_err(|_| AbiError::InvalidArg)?;
+                let out_cap = u32::try_from(out.len()).map_err(|_| AbiError::InvalidArg)?;
+                let in_ptr = if input.is_empty() { 0 } else { input.as_ptr() as u32 };
+                let out_ptr = if out.is_empty() { 0 } else { out.as_mut_ptr() as u32 };
+                let ret = unsafe {
+                    krust_sys::host_addon_call(addon_id, op_id, in_ptr, in_len, out_ptr, out_cap)
+                };
+                if ret < 0 {
+                    return Err(AbiError::from_i32(ret));
+                }
+                let written = ret as usize;
+                if written > out.len() {
+                    return Err(AbiError::Internal);
+                }
+                Ok(written)
+            }
+            ContextBackend::Mock(state) => {
+                const MAX_ADDON_PAYLOAD_BYTES: usize = 262_144;
+                if input.len() > MAX_ADDON_PAYLOAD_BYTES || out.len() > MAX_ADDON_PAYLOAD_BYTES {
+                    return Err(AbiError::InvalidArg);
+                }
+                match state.addon_handlers.get(&addon_id) {
+                    Some(handler) => {
+                        let written = handler(op_id, input, out)?;
+                        if written > out.len() {
+                            return Err(AbiError::Internal);
+                        }
+                        Ok(written)
+                    }
+                    None => Err(AbiError::Unsupported),
+                }
+            }
         }
     }
 }
@@ -523,6 +578,32 @@ impl MockFlightContext {
 
     pub fn clear_mock_ipc_outbox(&mut self) {
         self.mock_state_mut().ipc_outbox.clear();
+    }
+
+    /// Registers a mock handler for [`FlightContext::addon_call`] under `addon_id`.
+    ///
+    /// Overwrites any previously registered handler for the same `addon_id`.
+    pub fn register_addon_handler(
+        &mut self,
+        addon_id: u32,
+        handler: impl Fn(u32, &[u8], &mut [u8]) -> Result<usize, AbiError> + 'static,
+    ) {
+        self.mock_state_mut()
+            .addon_handlers
+            .insert(addon_id, Box::new(handler));
+    }
+
+    /// Unregisters the mock addon handler for `addon_id`, returning `true` if one was present.
+    pub fn unregister_addon_handler(&mut self, addon_id: u32) -> bool {
+        self.mock_state_mut()
+            .addon_handlers
+            .remove(&addon_id)
+            .is_some()
+    }
+
+    /// Removes all registered mock addon handlers.
+    pub fn clear_addon_handlers(&mut self) {
+        self.mock_state_mut().addon_handlers.clear();
     }
 
     pub fn clear(&mut self) {

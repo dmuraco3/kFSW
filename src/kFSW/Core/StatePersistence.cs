@@ -15,7 +15,7 @@ namespace kFSW.Core
     }
 
     /// <summary>
-    /// Pure-C# (<c>netstandard2.0</c>/<c>net472</c>/<c>net8.0</c>) helpers for safe ConfigNode VM state persistence.
+    /// Pure-C# (<c>net472</c>/<c>net8.0</c>) helpers for safe ConfigNode VM state persistence.
     /// </summary>
     public static class StatePersistence
     {

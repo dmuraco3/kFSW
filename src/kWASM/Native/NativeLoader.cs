@@ -201,6 +201,7 @@ namespace kWASM.Native
                 BindSymbol<KwasmNativeDelegates.EngineFreeDelegate>(handle, "kwasm_engine_free", libraryPath),
                 BindSymbol<KwasmNativeDelegates.ModuleCompileDelegate>(handle, "kwasm_module_compile", libraryPath),
                 BindSymbol<KwasmNativeDelegates.ModuleFreeDelegate>(handle, "kwasm_module_free", libraryPath),
+                BindSymbol<KwasmNativeDelegates.ModuleGetEnvImportsDelegate>(handle, "kwasm_module_get_env_imports", libraryPath),
                 BindSymbol<KwasmNativeDelegates.InstanceNewDelegate>(handle, "kwasm_instance_new", libraryPath),
                 BindSymbol<KwasmNativeDelegates.InstanceFreeDelegate>(handle, "kwasm_instance_free", libraryPath),
                 BindSymbol<KwasmNativeDelegates.TickDelegate>(handle, "kwasm_tick", libraryPath),

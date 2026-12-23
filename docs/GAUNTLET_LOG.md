@@ -69,3 +69,19 @@ A second independent critic (persona: veteran KSP + kOS player & intermediate Ru
 | **31** | MEDIUM | Career `patchedConicSolver == null` before Tracking Station Lv2 & idle multi-pod EC drain. | Guarded `patchedConicSolver` / `UnlockedFlightPlanning` (`ERR_UNSUPPORTED`) and set `IDLE` EC draw to `0 EC/s` (`ARCHITECTURE.md` §4.1, `KWASM_ABI.md` §5.4). |
 | **32** | MEDIUM | M9 TMR voting: 3× duplicate side-effecting host imports & `kfsw_init()` scrub desyncing phase back to `Prelaunch`. | Specified quorum-deduplicated side effects and peer state-copy scrub (`kfsw_save_state` → `kfsw_load_state`) (`ARCHITECTURE.md` §9.3, `ROADMAP.md` M9). |
 | **33** | LOW | M8 `TEXT_INPUT` widgets need `InputLockManager` focus guard & `WINDOW_CLOSED` handling. | Shared terminal's `InputLockManager` guard across `TEXT_INPUT`, added `WINDOW_CLOSED` event, and updated Example 2 to return `Result` (`ARCHITECTURE.md` §9.2, `KWASM_ABI.md` §4.4, `KRUST_SDK.md` §6). |
+
+---
+
+## Milestone 7 Implementation Gauntlet (Round 1)
+
+**Date:** 2026-12-23  
+**Process:** `1× fresh Adversarial Code Reviewer (Model: "pro")` → `flash` fix workers → full build & automated test re-verification (Round 2 `pro` re-audit skipped per policy since Round 1 surfaced **0 Critical** findings).
+
+### Executive Summary
+- **Round 1 Review Findings:** **0 Critical, 6 Major, 9 Minor**
+- **Fixes Applied:** All **6 Major** findings, quick **Minor** items, and **2 xUnit analyzer warnings** were resolved and re-verified at **0 warnings, 0 errors, 416 / 416 tests green** (`src/kRust`: 90/90 including `no_std + alloc` `postcard` & `wasm32-unknown-unknown`; `src/kWASM.Native`: 17/17; `src/kWASM.Tests`: 309/309 across +113 new tests in `M7CareerTests.cs`, `AddonRegistryTests.cs`, `LifecycleStressTests.cs`).
+- **Binary & Deployment Parity:** `GameData/kFSW/Plugins/PluginData/x86_64/kwasm_native.dll` SHA-256 verified against `target/release/kwasm_native.dll` (`D262AA6AC7D1CB15FE5AFED08A7FBD3082A379CF59323EDD0CCA5172D0A29987`, exports `kwasm_module_get_env_imports`); `kWASM` (`net472;net8.0`, zero `netstandard` ref) & `kFSW` (`net472`) built with **0 warnings, 0 errors** and deployed to `C:\KSP_Dev` (live in-game verification pending; stale `C:\KSP_Dev\GameData\kFSW\Parts\kfsw_core_t3_125.cfg` requires manual removal).
+
+### KSP 1.12.5 Discoveries Verified During M7
+- **`SetDifficultyPreset` Runs With `HighLogic.CurrentGame == null`:** During New Game creation, KSP invokes `GameParameters.CustomParameterNode.SetDifficultyPreset` before `HighLogic.CurrentGame` is initialized.
+- **Difficulty Menu Enum Slider Support:** `DifficultyOptionsMenu.CreateDifficultWindow()` supports contiguous `enum` fields via `DialogGUISlider` (IL-verified for `KFSWGameParameters.CapabilityGatingMode`: `AutoByGameMode` / `AlwaysUnlockAll` / `AlwaysEnforceTiers`).

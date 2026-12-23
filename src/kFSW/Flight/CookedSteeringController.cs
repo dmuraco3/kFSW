@@ -7,12 +7,10 @@ namespace kFSW.Flight
 {
     /// <summary>
     /// Host-side cooked steering controller bridging KSP 1.12.5 <see cref="ITorqueProvider"/> modules
-    /// (<see cref="ModuleReactionWheel"/>, <see cref="ModuleRCS"/>/<see cref="ModuleRCSFX"/>, <see cref="ModuleGimbal"/>)
+    /// (<see cref="ModuleReactionWheel"/>, <see cref="ModuleRCS"/>/<see cref="ModuleRCSFX"/>,
+    /// <see cref="ModuleGimbal"/>, <see cref="ModuleControlSurface"/>/<see cref="ModuleAeroSurface"/>)
     /// and <c>vessel.MOI</c> into <see cref="CookedSteeringSolver"/> with zero steady-state GC allocations.
     /// </summary>
-    /// <remarks>
-    /// Aerodynamic <see cref="ModuleControlSurface"/> torque is intentionally excluded in M4 (deferred to M7).
-    /// </remarks>
     public sealed class CookedSteeringController
     {
         private enum TorqueProviderKind : byte
@@ -20,6 +18,7 @@ namespace kFSW.Flight
             ReactionWheel = 0,
             Rcs = 1,
             Gimbal = 2,
+            ControlSurface = 3,
         }
 
         private readonly struct TorqueProviderEntry
@@ -30,6 +29,7 @@ namespace kFSW.Flight
             public readonly ModuleReactionWheel? ReactionWheel;
             public readonly ModuleRCS? Rcs;
             public readonly ModuleGimbal? Gimbal;
+            public readonly ModuleControlSurface? ControlSurface;
 
             public TorqueProviderEntry(
                 TorqueProviderKind kind,
@@ -37,7 +37,8 @@ namespace kFSW.Flight
                 PartModule module,
                 ModuleReactionWheel? reactionWheel = null,
                 ModuleRCS? rcs = null,
-                ModuleGimbal? gimbal = null)
+                ModuleGimbal? gimbal = null,
+                ModuleControlSurface? controlSurface = null)
             {
                 Kind = kind;
                 Provider = provider;
@@ -45,6 +46,7 @@ namespace kFSW.Flight
                 ReactionWheel = reactionWheel;
                 Rcs = rcs;
                 Gimbal = gimbal;
+                ControlSurface = controlSurface;
             }
         }
 
@@ -92,8 +94,8 @@ namespace kFSW.Flight
                         continue;
                     }
 
-                    // ModuleRCSFX derives from ModuleRCS, so this captures both.
-                    // ModuleControlSurface is intentionally excluded for M4 (deferred to M7).
+                    // ModuleRCSFX derives from ModuleRCS, and ModuleAeroSurface derives from ModuleControlSurface,
+                    // so both subclasses are captured here without per-part list allocations.
                     if (module is ModuleReactionWheel rw)
                     {
                         _providers.Add(new TorqueProviderEntry(
@@ -117,6 +119,14 @@ namespace kFSW.Flight
                             gimbal,
                             gimbal,
                             gimbal: gimbal));
+                    }
+                    else if (module is ModuleControlSurface cs)
+                    {
+                        _providers.Add(new TorqueProviderEntry(
+                            TorqueProviderKind.ControlSurface,
+                            cs,
+                            cs,
+                            controlSurface: cs));
                     }
                 }
             }
@@ -245,14 +255,24 @@ namespace kFSW.Flight
             out Vec3d posTorqueFrdNm,
             out Vec3d negTorqueFrdNm)
         {
-            double posPitch = 0.0;
-            double posRoll = 0.0;
-            double posYaw = 0.0;
-            double negPitch = 0.0;
-            double negRoll = 0.0;
-            double negYaw = 0.0;
+            double basePosPitch = 0.0;
+            double basePosRoll = 0.0;
+            double basePosYaw = 0.0;
+            double baseNegPitch = 0.0;
+            double baseNegRoll = 0.0;
+            double baseNegYaw = 0.0;
+
+            double aeroPosPitch = 0.0;
+            double aeroPosRoll = 0.0;
+            double aeroPosYaw = 0.0;
+            double aeroNegPitch = 0.0;
+            double aeroNegRoll = 0.0;
+            double aeroNegYaw = 0.0;
 
             bool rcsGroupOn = vessel.ActionGroups != null && vessel.ActionGroups[KSPActionGroup.RCS];
+            double aeroAuthorityFactor = CookedSteeringMath.ComputeControlSurfaceAuthorityFactor(
+                vessel.atmDensity,
+                vessel.dynamicPressurekPa);
 
             for (int i = 0; i < _providers.Count; i++)
             {
@@ -321,6 +341,27 @@ namespace kFSW.Flight
 
                         break;
                     }
+
+                    case TorqueProviderKind.ControlSurface:
+                    {
+                        ModuleControlSurface? cs = entry.ControlSurface;
+                        // Strictly zero aerodynamic torque in vacuum or when deployed/shielded.
+                        if (aeroAuthorityFactor <= 0.0 ||
+                            cs == null ||
+                            cs.deploy ||
+                            cs.part.ShieldedFromAirstream)
+                        {
+                            continue;
+                        }
+
+                        scale = TelemetryMath.ClampFinite(System.Math.Abs(cs.authorityLimiter) * 0.01, 0.0, 1.5);
+                        if (scale <= 0.0)
+                        {
+                            continue;
+                        }
+
+                        break;
+                    }
                 }
 
                 entry.Provider.GetPotentialTorque(out Vector3 pos, out Vector3 neg);
@@ -343,17 +384,36 @@ namespace kFSW.Flight
                     if (!entry.Gimbal.enableRoll) { pY = 0.0; nY = 0.0; }
                     if (!entry.Gimbal.enableYaw) { pZ = 0.0; nZ = 0.0; }
                 }
+                else if (entry.Kind == TorqueProviderKind.ControlSurface && entry.ControlSurface != null)
+                {
+                    if (entry.ControlSurface.ignorePitch) { pX = 0.0; nX = 0.0; }
+                    if (entry.ControlSurface.ignoreRoll) { pY = 0.0; nY = 0.0; }
+                    if (entry.ControlSurface.ignoreYaw) { pZ = 0.0; nZ = 0.0; }
 
-                posPitch += pX;
-                posRoll += pY;
-                posYaw += pZ;
-                negPitch += nX;
-                negRoll += nY;
-                negYaw += nZ;
+                    aeroPosPitch += pX;
+                    aeroPosRoll += pY;
+                    aeroPosYaw += pZ;
+                    aeroNegPitch += nX;
+                    aeroNegRoll += nY;
+                    aeroNegYaw += nZ;
+                    continue;
+                }
+
+                basePosPitch += pX;
+                basePosRoll += pY;
+                basePosYaw += pZ;
+                baseNegPitch += nX;
+                baseNegRoll += nY;
+                baseNegYaw += nZ;
             }
 
-            posTorqueFrdNm = CookedSteeringMath.ConvertKspTorqueToFrdNm(posPitch, posRoll, posYaw);
-            negTorqueFrdNm = CookedSteeringMath.ConvertKspTorqueToFrdNm(negPitch, negRoll, negYaw);
+            Vec3d basePosFrdNm = CookedSteeringMath.ConvertKspTorqueToFrdNm(basePosPitch, basePosRoll, basePosYaw);
+            Vec3d baseNegFrdNm = CookedSteeringMath.ConvertKspTorqueToFrdNm(baseNegPitch, baseNegRoll, baseNegYaw);
+            Vec3d aeroPosFrdNm = CookedSteeringMath.ConvertKspTorqueToFrdNm(aeroPosPitch, aeroPosRoll, aeroPosYaw);
+            Vec3d aeroNegFrdNm = CookedSteeringMath.ConvertKspTorqueToFrdNm(aeroNegPitch, aeroNegRoll, aeroNegYaw);
+
+            posTorqueFrdNm = CookedSteeringMath.CombineActuatorTorqueFrdNm(in basePosFrdNm, in aeroPosFrdNm, aeroAuthorityFactor);
+            negTorqueFrdNm = CookedSteeringMath.CombineActuatorTorqueFrdNm(in baseNegFrdNm, in aeroNegFrdNm, aeroAuthorityFactor);
         }
     }
 }

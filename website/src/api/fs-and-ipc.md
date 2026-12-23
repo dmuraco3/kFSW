@@ -11,7 +11,7 @@ kFSW provides two persistent/shared communication primitives to flight software:
 
 | Constant (`krust::fs_ipc`) | Value | Scope |
 | :--- | :--- | :--- |
-| `DEFAULT_FLASH_QUOTA_BYTES` | `512 * 1024` (`512 KiB`) | Default per-CPU `Volume::Flash` payload quota |
+| `DEFAULT_FLASH_QUOTA_BYTES` | `512 * 1024` (`512 KiB`) | Default/Tier 1 `Volume::Flash` payload quota (`2 MiB` on Tier 2, `8 MiB` on Tier 3) |
 | `MAX_FS_READ_BYTES` | `16 * 1024 * 1024` (`16 MiB`) | Max file size grown automatically by `Fs::read` |
 | `MAX_FS_LIST_BYTES` | `1024 * 1024` (`1 MiB`) | Max JSON directory listing buffer grown by `Fs::list` |
 | `MAX_FS_PATH_BYTES` | `256` bytes | Max virtual path length |
@@ -123,11 +123,13 @@ impl Ipc<'_> {
 - **Untagged sender fallback:** If the sending CPU has no `cpuTag`, the host supplies `"cpu_<coreId>"` (and `MockFlightContext` uses `"cpu_mock"`).
 - **Non-destructive `recv_into`:** If `sender_buf` or `data_buf` is too small, `recv_into` returns `Err(AbiError::BufferTooSmall)` and leaves the message at the head of the FIFO queue.
 - **0-byte payloads:** Sending `data: &[]` is valid—`recv_into` distinguishes a 0-byte message (`rc == 0 && sender_len > 0`) from an empty queue (`rc == 0 && sender_len == 0`).
-- **Delivery errors:** Returns `Err(AbiError::NotFound)` if no enabled reachable recipient matches `target_tag`, or `Err(AbiError::StorageFull)` if all matching recipients already have `64` queued messages.
+- **Delivery errors:** Returns `Err(AbiError::NotFound)` if no enabled reachable recipient matches `target_tag`, `Err(AbiError::CapabilityUnsupported)` if a cross-vessel send is attempted without `IPC_RADIO` (Tier 3, unless `Capability Gating` unlocks all), `Err(AbiError::NoCommNet)` during a CommNet blackout when `CommNet Required for Radio IPC` is active, or `Err(AbiError::StorageFull)` if all matching recipients already have `64` queued messages.
 
-> **CommNet Blackout Enforcement <span class="status-badge badge-soon">Coming Soon · M7</span>**
+> **CommNet Blackout Enforcement (`kFSW Flight Software` Difficulty Settings)**
 >
-> In Milestone 6, cross-vessel IPC radio delivery checks only that both vessels are loaded in physics range, and `Archive` access is local. Starting in **Milestone 7**, when CommNet realism is enabled, `Archive` access and cross-vessel radio IPC will enforce CommNet connectivity (returning `AbiError::NoCommNet` during blackout), while per-CPU `Volume::Flash` and same-vessel wired IPC remain available offline.
+> When stock KSP CommNet is enabled:
+> - **`CommNet Required for Archive`** *(default `true`)*: `Volume::Archive` operations (`read`, `read_into`, `write`, `delete`, `list`, `list_entries`) require an active KSC home link, returning `Err(AbiError::NoCommNet)` (`-5`) during blackout. Per-CPU `Volume::Flash` is always accessible offline.
+> - **`CommNet Required for Radio IPC`** *(default `true`)*: Cross-vessel `ctx.ipc().send(...)` requires `IPC_RADIO` and either a direct/relay CommNet link between the vessels or both vessels connected to KSC, returning `Err(AbiError::NoCommNet)` (`-5`) during blackout. Same-vessel wired IPC is always available offline (even on Tier 1).
 
 <div class="screenshot-placeholder">
 

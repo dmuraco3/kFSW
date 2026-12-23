@@ -39,8 +39,10 @@ Copy the `kFSW` folder into your KSP installation's `GameData/` directory alongs
         │   ├── telemetry_hello.wasm
         │   └── upper_m6.wasm
         ├── Parts/
-        │   ├── kfsw_core_125.cfg            <-- kFSW-125 Inline Flight Computer
-        │   └── kfsw_core_radial.cfg         <-- kFSW-R Radial Flight Computer
+        │   ├── kfsw_core_125.cfg            <-- kFSW-125 Inline Flight Computer (Tier 1)
+        │   ├── kfsw_core_radial.cfg         <-- kFSW-R Radial Flight Computer (Tier 1)
+        │   ├── kfsw_core_t2_125.cfg         <-- kFSW-250 Guidance Computer (Tier 2)
+        │   └── kfsw_core_t3_250.cfg         <-- kFSW-900 Deep-Space Avionics Core (Tier 3)
         └── Plugins/
             ├── kFSW.dll
             ├── kWASM.dll

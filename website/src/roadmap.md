@@ -1,6 +1,6 @@
 # Roadmap (Coming Soon)
 
-`kFSW` is actively developed in verified milestones. **Milestones M0–M6 are live and complete**, bringing the full `kWASM` runtime, `kRust` SDK, cooked steering, full kOS World API, cooperative `async`/`.await` mission control, virtual Flash storage, and multi-CPU IPC into KSP 1.12.5.
+`kFSW` is actively developed in verified milestones. **Milestones M0–M7 are live and complete**, bringing the full `kWASM` runtime, `kRust` SDK, cooked steering (including atmospheric control surfaces), full kOS World API, cooperative `async`/`.await` mission control, virtual Flash storage, multi-CPU IPC, Career hardware tiers, CommNet enforcement, and `host_addon_call` into KSP 1.12.5.
 
 ---
 
@@ -16,7 +16,7 @@
 | **M4** | **Live** | `311ea7e` | `CookedSteeringController` (`ITorqueProvider` + `vessel.MOI` cascaded PID), verified live in KSP (**85.88 km × 83.26 km** hands-free Kerbin orbit) |
 | **M5** | **Live** | `c48feaf` | Full kOS World API (38 host imports): generational `HandleTable`, Parts/Modules, Orbits/Conic Patches, Nodes, Warp, Targets, `HUDTEXT`, `VECDRAW`, verified live (Kerbin → Mun orbit) |
 | **M6** | **Live** | `d5df724` | `krust::task` cooperative `async`/`.await` (`wait_until`, `sleep_ut`, `join!`, `select!`), `FlashVolume` (512 KiB), `IpcRouter` multi-CPU bus, `TAG`/`LS`/`CAT`/`RM`, `upper_m6` + `booster_m6` |
-| **M7** | **Coming Soon** | — | Career Tiers, CommNet enforcement, EC tier tuning & brownout hardening, `host_addon_call`, Aero spaceplane steering, lifecycle hardening & cross-platform CI |
+| **M7** | **Live** | — | Career hardware tiers (T1–T3 parts), `kFSW Flight Software` difficulty settings, CommNet blackout enforcement, Career building guards, `ModuleControlSurface` aero steering, `host_addon_call` |
 | **M8** | **Coming Soon** | — | **Stretch Goal 1:** User-programmable retained-mode custom GUIs & 10–20 Hz `Texture2D` live telemetry plots |
 | **M9** | **Coming Soon** | — | **Stretch Goal 2:** Toggleable Cosmic Radiation Bit-Flips (`SimulateCosmicSEU`) & 3-CPU 2-of-3 TMR Voting Groups |
 
@@ -31,33 +31,31 @@ Every commit passes the full multi-language test suite:
 
 ---
 
-## <span class="status-badge badge-soon">Coming Soon · M7</span> Career Tiers, CommNet, Aero Steering & Cross-Platform CI
+## <span class="status-badge badge-live">Live · M7</span> Career Tiers, CommNet, Aero Steering & Extension Bridge
 
-Milestone 7 integrates `kFSW` into KSP's Career and Science progression, hardens power and vessel-lifecycle edge cases, adds atmospheric spaceplane steering, and automates native builds for all three desktop OSes.
+Milestone 7 integrates `kFSW` into KSP's Career and Science progression, enforces CommNet realism, adds atmospheric control-surface steering, and introduces the `host_addon_call` extension registry.
 
 ### Tiered Flight Computer Hardware
 
-`ModuleKFSWCore` parts scale across three Career/Science hardware tiers:
+`ModuleKFSWCore` scales across four standalone parts spanning three Career/Science hardware tiers:
 
-| Tier | Target Tech Node | Flash Volume | `cyclesPerTick` (`50 Hz`) | Hardware Capabilities (`capabilities` bitmask) |
-| :---: | :--- | :---: | :---: | :--- |
-| **Tier 1** *(Early Flight Computer)* | Flight Control / Electrics | **512 KiB** | **~100k** | `RAW_CONTROL`, **`COOKED_STEERING`**, basic telemetry, staging, terminal/telecommands, local `Flash` |
-| **Tier 2** *(Guidance Computer)* | Precision Eng. / Automation | **2 MiB** | **~500k** | Adds `ORBIT_SOLVER`, `MANEUVER_NODES`, `TIMEWARP`, `PART_REFLECTION` |
-| **Tier 3** *(Deep-Space Avionics Core)* | Large Probes / Unmanned Tech | **8 MiB** | **~2M+** | Adds `IPC_RADIO`, `TMR_VOTING` (M9), ultra-low power & mass |
+| Tier | Parts (`.cfg`) | Tech Required | Flash Volume | `cyclesPerTick` (`50 Hz`) | Hardware Capabilities (`capabilities` bitmask) |
+| :---: | :--- | :--- | :---: | :---: | :--- |
+| **Tier 1** | `kfsw_core_125`, `kfsw_core_radial` | `flightControl` | **512 KiB** | **100,000** | `RAW_CONTROL`, **`COOKED_STEERING`** |
+| **Tier 2** | `kfsw_core_t2_125` (1.25 m) | `precisionEngineering` | **2 MiB** | **500,000** | Adds `ORBIT_SOLVER`, `MANEUVER_NODES`, `TIMEWARP`, `PART_REFLECTION` |
+| **Tier 3** | `kfsw_core_t3_250` (2.5 m) | `largeUnmanned` | **8 MiB** | **2,000,000** | Adds `IPC_RADIO`, `TMR_VOTING` (M9), ultra-low `0.02 EC/s` draw |
 
 - **`COOKED_STEERING` at Tier 1:** Attitude hold and steering helpers are available immediately at Tier 1 so early orbital rockets fly cleanly without requiring raw PID tuning.
 - **`CUSTOM_GUI` Never Tech-Gated:** Custom user GUIs and live telemetry plots (M8) remain **ungated across all tiers** as a quality-of-life visualization tool.
-- **`UnlockAllCapabilities` Toggle:** A KSP Difficulty Settings toggle (`false` in Career, `true` in Sandbox) unlocks **feature/capability gating only** — Flash volume and `cyclesPerTick` **continue to scale with hardware tier** so upgrading avionics stays meaningful.
-- **Load-Time & Runtime Enforcement:** `kWASM` inspects a binary's `"env"` imports on `LOAD` and rejects modules requiring higher-tier capabilities with a clear error; gated runtime calls return `ERR_CAPABILITY_UNSUPPORTED (-10)`.
+- **`Capability Gating` Difficulty Setting (`kFSW Flight Software`):** Choose `AutoByGameMode` (default: unlocks all capabilities in Sandbox and enforces hardware tiers in Career/Science), `AlwaysUnlockAll`, or `AlwaysEnforceTiers`. Bypassing capability gating unlocks **feature/capability gating only** — Flash volume and `cyclesPerTick` ceilings still scale with hardware tier.
+- **Load-Time & Runtime Enforcement:** `kWASM` inspects a binary's `"env"` imports on `LOAD` and rejects modules requiring higher-tier capabilities with a clear error; gated runtime calls return `ERR_CAPABILITY_UNSUPPORTED (-10)`, and `CYCLES` enforces each tier's `cyclesPerTick` ceiling.
 
-### Career Building Checks, Power Draw, CommNet & AddOns
+### Career Building Checks, CommNet, Aero Steering & AddOns
 
-- **Career Building-Unlock Guards:** `host_orbit_get_patch_*` and `host_node_*` verify `vessel.patchedConicSolver != null` and `GameVariables.Instance.UnlockedFlightPlanning`, returning `ERR_UNSUPPORTED (-7)` with a diagnostic until Tracking Station and Mission Control Level 2 are unlocked.
-- **ElectricCharge Tier Tuning & Brownout Hardening:** `ModuleKFSWCore` already draws configurable EC (`0 EC/s` when `IDLE` so multi-pod craft never drain batteries), transitions cleanly to `BROWNOUT` if vessel EC hits `0`, and resumes when power returns; M7 tunes per-tier EC budgets and hardens brownout edge cases.
-- **CommNet Blackout Enforcement:** Optional CommNet realism gates host `Archive` access and radio inter-CPU IPC behind an active KSC link (`ERR_NO_COMMNET = -5`), while onboard `Flash` and wired same-vessel IPC stay available in blackout.
-- **`host_addon_call` Extension Registry:** Exposes `host_addon_call(addon_id, op_id, ...)` for third-party mod integrations (e.g., FAR, RealFuels, Trajectories, AGX).
-- **Aerodynamic Spaceplane Steering:** Adds `ModuleControlSurface` aerodynamic torque aggregation and gain tuning to `CookedSteeringController` for atmospheric planes and spaceplane re-entry.
-- **Lifecycle Stress Hardening & Cross-Platform CI:** Hardened handling of docking (`onPartCouple`), undocking, vessel switching, on-rails timewarp (`vessel.packed`), and vessel unload/reload — backed by automated CI builds for **Windows x64** (`kwasm_native.dll`), **Linux x64** (`libkwasm_native.so`), and **macOS `x86_64`** (`libkwasm_native.dylib`, running on both Intel and Apple Silicon Macs under Rosetta 2).
+- **Career Building-Unlock Guards:** `host_orbit_get_patch_*` checks Tracking Station Level 2 (`PatchedConics`), and `host_node_*` checks both Tracking Station Level 2 and Mission Control Level 2 (`UnlockedFlightPlanning`), returning `ERR_UNSUPPORTED (-7)` with a diagnostic until unlocked.
+- **CommNet Blackout Enforcement:** Under `kFSW Flight Software` difficulty settings, `CommNet Required for Archive` and `CommNet Required for Radio IPC` (both enabled by default when KSP CommNet is active) gate host `Archive` access and cross-vessel radio IPC behind CommNet connectivity (`ERR_NO_COMMNET = -5` in blackout), while local `Flash` and same-vessel wired IPC remain available offline.
+- **`host_addon_call` Extension Registry:** Exposes `host_addon_call(addon_id, op_id, ...)` (`ctx.addon_call(...)` in `kRust` and `MockFlightContext::register_addon_handler` in tests) for third-party mod integrations.
+- **Aerodynamic Spaceplane Steering:** `CookedSteeringController` aggregates `ModuleControlSurface` / `ModuleAeroSurface` aerodynamic torque (fading smoothly from vacuum to full authority between `100 Pa` and `2000 Pa` dynamic pressure) for atmospheric planes and spaceplane re-entry.
 
 ---
 

@@ -25,6 +25,9 @@ namespace kFSW.Flight
         private readonly TargetAndVisualService _visuals;
         private readonly StorageAndIpcService _storageAndIpc;
         private readonly byte[] _scratch = new byte[ScratchCapacity];
+        private byte[] _addonInScratch = Array.Empty<byte>();
+        private byte[] _addonOutScratch = Array.Empty<byte>();
+        private KfswCapabilities _loggedDeniedCaps;
 
         public KFSWHostDispatcher(ModuleKFSWCore core)
         {
@@ -66,10 +69,21 @@ namespace kFSW.Flight
             switch (kind)
             {
                 case HandleKind.Part:
-                    return target is Part p && p != null && p.gameObject != null && p.vessel != null && p.vessel.loaded;
+                    return target is Part p
+                        && p != null
+                        && p.gameObject != null
+                        && p.vessel != null
+                        && p.vessel == _core.CurrentVessel
+                        && p.vessel.loaded;
 
                 case HandleKind.PartModule:
-                    return target is PartModule m && m != null && m.part != null && m.part.gameObject != null && m.part.vessel != null && m.part.vessel.loaded;
+                    return target is PartModule m
+                        && m != null
+                        && m.part != null
+                        && m.part.gameObject != null
+                        && m.part.vessel != null
+                        && m.part.vessel == _core.CurrentVessel
+                        && m.part.vessel.loaded;
 
                 case HandleKind.Body:
                     return target is CelestialBody b && b != null;
@@ -97,6 +111,13 @@ namespace kFSW.Flight
             if (memory == null)
             {
                 return (long)AbiError.InvalidArg;
+            }
+
+            if (!IsAlwaysAllowedImport(importId) &&
+                !CapabilityGating.CheckImportAllowed(importId, _core.EffectiveCapabilities, out KfswCapabilities missingCap))
+            {
+                LogCapabilityDeniedOnce(importId, missingCap);
+                return (long)AbiError.CapabilityUnsupported;
             }
 
             switch (importId)
@@ -253,7 +274,7 @@ namespace kFSW.Flight
                     return _storageAndIpc.HandleIpcRecv(memory, ref args);
 
                 case KwasmImportId.HostAddonCall:
-                    return (long)AbiError.Unsupported;
+                    return HandleAddonCall(memory, ref args);
 
                 default:
                     return (long)AbiError.Unsupported;
@@ -352,6 +373,119 @@ namespace kFSW.Flight
 
             _core.SetStatusLine(SanitizeSingleLine(raw, MaxStatusChars));
             return (long)AbiError.Ok;
+        }
+
+        private long HandleAddonCall(IKwasmCallerMemory memory, ref KwasmCallArgs args)
+        {
+            if (args.Count < 6)
+            {
+                return (long)AbiError.InvalidArg;
+            }
+
+            uint addonId = args.GetU32(0);
+            uint opId = args.GetU32(1);
+            uint inPtr = args.GetU32(2);
+            uint inLen = args.GetU32(3);
+            uint outPtr = args.GetU32(4);
+            uint outCap = args.GetU32(5);
+
+            if (inLen > (uint)AddonCallRegistry.MaxPayloadBytes ||
+                outCap > (uint)AddonCallRegistry.MaxPayloadBytes ||
+                (inLen > 0u && (inPtr == 0u || (ulong)inPtr + inLen > uint.MaxValue)) ||
+                (outCap > 0u && (outPtr == 0u || (ulong)outPtr + outCap > uint.MaxValue)))
+            {
+                return (long)AbiError.InvalidArg;
+            }
+
+            byte[] inBuf;
+            if (inLen == 0u)
+            {
+                inBuf = Array.Empty<byte>();
+            }
+            else
+            {
+                inBuf = EnsureBuffer(ref _addonInScratch, (int)inLen);
+                AbiError readErr = memory.Read(inPtr, inBuf, 0, (int)inLen);
+                if (readErr != AbiError.Ok)
+                {
+                    return (long)readErr;
+                }
+            }
+
+            byte[] outBuf = outCap == 0u
+                ? Array.Empty<byte>()
+                : EnsureBuffer(ref _addonOutScratch, (int)outCap);
+
+            int rc = AddonRegistry.Dispatch(
+                _core,
+                addonId,
+                opId,
+                inBuf,
+                (int)inLen,
+                outBuf,
+                (int)outCap,
+                out int bytesWritten);
+
+            if (rc < 0)
+            {
+                return rc;
+            }
+
+            if (bytesWritten < 0 || bytesWritten > (int)outCap)
+            {
+                return (long)AbiError.Internal;
+            }
+
+            if (bytesWritten > 0)
+            {
+                AbiError writeErr = memory.Write(outPtr, outBuf, 0, bytesWritten);
+                if (writeErr != AbiError.Ok)
+                {
+                    return (long)writeErr;
+                }
+            }
+
+            return bytesWritten;
+        }
+
+        private static bool IsAlwaysAllowedImport(KwasmImportId importId)
+        {
+            switch (importId)
+            {
+                case KwasmImportId.HostLog:
+                case KwasmImportId.HostHudText:
+                case KwasmImportId.HostSetStatus:
+                case KwasmImportId.HostHandleRelease:
+                case KwasmImportId.HostHandleIsValid:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private void LogCapabilityDeniedOnce(KwasmImportId importId, KfswCapabilities missingCap)
+        {
+            if (missingCap == KfswCapabilities.None || (_loggedDeniedCaps & missingCap) == missingCap)
+            {
+                return;
+            }
+
+            _loggedDeniedCaps |= missingCap;
+            int requiredTier = CapabilityGating.RequiredTierFor(missingCap);
+            string capName = CapabilityGating.FormatCapabilities(missingCap);
+            string msg = $"[ERR_CAPABILITY_UNSUPPORTED] Host import {importId} blocked: requires {capName} (Tier {requiredTier}+ CPU).";
+            _core.LogBuffer.Add(LogLevel.Warn, msg, _core.CurrentMet);
+            UnityEngine.Debug.LogWarning($"[kFSW] {_core.DisplayName}: {msg}");
+        }
+
+        private static byte[] EnsureBuffer(ref byte[] buffer, int minBytes)
+        {
+            if (buffer.Length < minBytes)
+            {
+                buffer = new byte[minBytes];
+            }
+
+            return buffer;
         }
 
         private AbiError ReadUtf8(IKwasmCallerMemory memory, uint ptr, uint len, out string result)

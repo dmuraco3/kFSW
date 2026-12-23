@@ -49,6 +49,13 @@ namespace kWASM.Native
         internal delegate void ModuleFreeDelegate(IntPtr module);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int ModuleGetEnvImportsDelegate(
+            IntPtr module,
+            byte* outPtr,
+            uint outCap,
+            uint* outLen);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate IntPtr InstanceNewDelegate(
             IntPtr engine,
             IntPtr module,
@@ -132,7 +139,7 @@ namespace kWASM.Native
     }
 
     /// <summary>
-    /// Cached table of all 15 bound <c>kwasm_native</c> C FFI entry points.
+    /// Cached table of all 16 bound <c>kwasm_native</c> C FFI entry points.
     /// </summary>
     internal sealed class KwasmNativeFunctions
     {
@@ -142,6 +149,7 @@ namespace kWASM.Native
         internal KwasmNativeDelegates.EngineFreeDelegate EngineFree { get; }
         internal KwasmNativeDelegates.ModuleCompileDelegate ModuleCompile { get; }
         internal KwasmNativeDelegates.ModuleFreeDelegate ModuleFree { get; }
+        internal KwasmNativeDelegates.ModuleGetEnvImportsDelegate ModuleGetEnvImports { get; }
         internal KwasmNativeDelegates.InstanceNewDelegate InstanceNew { get; }
         internal KwasmNativeDelegates.InstanceFreeDelegate InstanceFree { get; }
         internal KwasmNativeDelegates.TickDelegate Tick { get; }
@@ -159,6 +167,7 @@ namespace kWASM.Native
             KwasmNativeDelegates.EngineFreeDelegate engineFree,
             KwasmNativeDelegates.ModuleCompileDelegate moduleCompile,
             KwasmNativeDelegates.ModuleFreeDelegate moduleFree,
+            KwasmNativeDelegates.ModuleGetEnvImportsDelegate moduleGetEnvImports,
             KwasmNativeDelegates.InstanceNewDelegate instanceNew,
             KwasmNativeDelegates.InstanceFreeDelegate instanceFree,
             KwasmNativeDelegates.TickDelegate tick,
@@ -175,6 +184,7 @@ namespace kWASM.Native
             EngineFree = engineFree;
             ModuleCompile = moduleCompile;
             ModuleFree = moduleFree;
+            ModuleGetEnvImports = moduleGetEnvImports;
             InstanceNew = instanceNew;
             InstanceFree = instanceFree;
             Tick = tick;

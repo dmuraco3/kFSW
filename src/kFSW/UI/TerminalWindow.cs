@@ -92,6 +92,7 @@ namespace kFSW.UI
         // Cached header/status strings to minimize OnGUI allocations.
         private ModuleKFSWCore? _cachedMetaCore;
         private VmState _cachedState;
+        private int _cachedHardwareTier;
         private string _cachedDisplayName = string.Empty;
         private string _cachedProgramPath = string.Empty;
         private string _cachedProgramName = "<none>";
@@ -1060,6 +1061,7 @@ namespace kFSW.UI
             }
 
             VmState state = core.State;
+            int hardwareTier = core.HardwareTier;
             string displayName = core.DisplayName ?? string.Empty;
             string programPath = core.LoadedProgramPath ?? string.Empty;
             string statusLine = core.StatusLine ?? string.Empty;
@@ -1071,6 +1073,7 @@ namespace kFSW.UI
 
             if (core == _cachedMetaCore &&
                 state == _cachedState &&
+                hardwareTier == _cachedHardwareTier &&
                 string.Equals(displayName, _cachedDisplayName, StringComparison.Ordinal) &&
                 string.Equals(programPath, _cachedProgramPath, StringComparison.Ordinal) &&
                 string.Equals(statusLine, _cachedStatusLine, StringComparison.Ordinal) &&
@@ -1085,6 +1088,7 @@ namespace kFSW.UI
 
             _cachedMetaCore = core;
             _cachedState = state;
+            _cachedHardwareTier = hardwareTier;
             _cachedDisplayName = displayName;
             _cachedProgramPath = programPath;
             _cachedProgramName = string.IsNullOrEmpty(programPath) ? "<none>" : Path.GetFileName(programPath);
@@ -1096,7 +1100,7 @@ namespace kFSW.UI
             _cachedFuelBudget = fuelBudget;
             _cachedAuthority = authority;
 
-            _cachedHeaderLabel = $"{displayName} [{state}]";
+            _cachedHeaderLabel = $"[T{hardwareTier}] {displayName} [{state}]";
 
             if (fuelBudget > 0UL)
             {
@@ -1126,7 +1130,7 @@ namespace kFSW.UI
                     ? " | " + statusLine
                     : string.Empty;
 
-            _cachedStatusBar = $"PRG: {_cachedProgramName} | AUTH: {authText} | CPU: {fuelText}{note}";
+            _cachedStatusBar = $"PRG: {_cachedProgramName} | AUTH: {authText} | CYCLES: {fuelText}{note}";
         }
 
         private bool IsTextInputFocused()

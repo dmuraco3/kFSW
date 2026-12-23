@@ -91,7 +91,7 @@ Click **EXPAND** (or open the terminal while uncollapsed) to access the full com
 
 ### CPU Cycle Meter (`cyclesPerTick`)
 
-Both the Flight Strip and the Terminal status sub-bar track per-tick cycle consumption against the core's configured limit (`2,000,000` cycles by default):
+Both the Flight Strip and the Terminal status sub-bar track per-tick cycle consumption against the core's configured `cyclesPerTick` limit (`100,000` default/max on Tier 1, `500,000` on Tier 2, `2,000,000` on Tier 3):
 
 - **Green bar (`< 60%`):** Comfortable headroom (`last / limit < 0.60`).
 - **Amber bar (`60%–85%`):** Elevated cycle usage (`0.60` to `< 0.85`).
@@ -187,4 +187,5 @@ When **`HOT`** is enabled in the terminal header and a program is loaded (`State
 
 - `KFSWExecutive` polls the active `.wasm` file's UTC write timestamp every **`0.2 s`**.
 - After detecting a change, it waits a **`0.2 s` debounce** window, verifies the file can be opened cleanly and starts with a valid WASM `\0asm` header (`>= 8` bytes), and then automatically queues `RELOAD --keep-state`.
+- If `CommNet Required for Archive` is active during a CommNet blackout, `HOT` logs `[ERR_NO_COMMNET]` once and automatically triggers the reload as soon as a KSC home link returns.
 - Point your Archive (`ARCHIVE <path>`) directly at Cargo's `target/wasm32-unknown-unknown/release` directory for instant `cargo build` → live in-flight reload!

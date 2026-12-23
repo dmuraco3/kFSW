@@ -250,7 +250,7 @@ pub struct OrbitPatchInfo {
 //   OrbitEndTransition::MANEUVER  = Self(4)
 ```
 
-> **Career Mode Note:** For vessel targets (`target_handle == 0` or a `Vessel` handle), `patch_count`, `patch_info`, and `patches` return `Err(AbiError::Unsupported)` until Patched Conics / Flight Planning are unlocked (Tracking Station + Mission Control Level 2). Body orbit queries remain available.
+> **Career Mode Note:** For vessel targets (`target_handle == 0` or a `Vessel` handle), `patch_count`, `patch_info`, and `patches` require `ORBIT_SOLVER` (Tier 2+) and **Tracking Station Level 2** (`PatchedConics`), returning `Err(AbiError::Unsupported)` until unlocked. Body orbit queries remain available once `ORBIT_SOLVER` is unlocked.
 
 ---
 
@@ -274,7 +274,7 @@ impl NodesApi<'_> {
 ```
 
 - Notice parameter order in `create`/`update`: `(ut, radial, normal, prograde)` in `s` and `m/s`.
-- Requires Career Flight Planning unlocked (`Err(AbiError::Unsupported)` otherwise; `create` returns `Err(AbiError::NotFound)` on raw ABI handle `0` if creation fails).
+- Requires `MANEUVER_NODES` (Tier 2+) and Career Flight Planning unlocked (**Tracking Station Level 2 and Mission Control Level 2**, returning `Err(AbiError::Unsupported)` otherwise; `create` returns `Err(AbiError::NotFound)` on raw ABI handle `0` if creation fails).
 
 ---
 
@@ -391,6 +391,28 @@ impl VecDrawApi<'_> {
 ```
 
 > **Lifecycle Trap:** If you ignore the returned `VecDraw` handle (`let _ = ctx.vecdraw().create(...)?;`), Rust immediately drops it at the end of the statement and calls `host_handle_release`, removing the arrow on the very same tick. Store your `VecDraw` handles in `Self` and update them with `ctx.vecdraw().update(...)`!
+
+---
+
+## AddOn Extension Bridge (`ctx.addon_call`)
+
+Guest programs can invoke host-side third-party C# mod integrations registered with `AddonRegistry` / `AddonCallRegistry` (`host_addon_call`):
+
+```rust
+impl FlightContext {
+    pub fn addon_call(
+        &self,
+        addon_id: u32,
+        op_id: u32,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, AbiError>;
+}
+```
+
+- Passes up to `262,144` bytes (`256 KiB`) in `input` to `(addon_id, op_id)` and writes the response into `out`, returning the byte count written (`Ok(n)`).
+- Returns `Err(AbiError::Unsupported)` when no handler is registered for `addon_id`.
+- In native unit tests, register mock handlers with [`MockFlightContext::register_addon_handler`](../krust/testing.md).
 
 <div class="screenshot-placeholder">
 

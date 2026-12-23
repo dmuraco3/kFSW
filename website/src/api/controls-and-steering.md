@@ -228,14 +228,13 @@ When `ModeFlags::COOKED_STEERING` is set, the host disables stock SAS and runs `
    - `ModuleReactionWheel` (requiring `wheelState == Active` and `actuatorModeCycle != 2`, scaled by `authorityLimiter * 0.01`, without checking `rw.operational` so idle wheels never deadlock)
    - `ModuleRCS` / `ModuleRCSFX` (when vessel RCS is enabled, unshielded, and not flamed out, respecting per-axis `enablePitch`/`enableRoll`/`enableYaw`)
    - `ModuleGimbal` (when not gimbal-locked, respecting per-axis `enablePitch`/`enableRoll`/`enableYaw`)
+   - `ModuleControlSurface` / `ModuleAeroSurface` (when not deployed or airstream-shielded, scaled by `|authorityLimiter| * 0.01` and an atmospheric dynamic-pressure authority factor from `0.0` in vacuum to `1.0` between `100 Pa` and `2000 Pa`, respecting `ignorePitch`/`ignoreRoll`/`ignoreYaw`)
 
    KSP torque (`kN·m` in `(pitch, roll, yaw)`) and `vessel.MOI` (`t·m²`) are converted into FRD `N·m` and `kg·m²` (`× 1000.0`).
 2. **Critically Damped Gains:** From `cooked_max_stopping_time` (`0.0` = default `2.0 s`; solver clamps positive values to `[0.1, 20.0] s`), the solver chooses `tau_pos` and `tau_rate` so `kPos * tauRate <= 0.24`, keeping the closed loop critically damped/slightly overdamped even under physics warp.
 3. **Live Geodesic Error:** `TelemetryFrame.steering_error_rad` reports the current geodesic error in radians (`PreviewSteeringError` computes it immediately on the tick a new target is commanded).
 
-> **Atmospheric Control Surfaces <span class="status-badge badge-soon">Coming Soon · M7</span>**
->
-> `ModuleControlSurface` aerodynamic torque is intentionally excluded from `CookedSteeringController` in Milestone 4–6 and is scheduled for **Milestone 7** (spaceplane/aero steering). In atmosphere today, `CookedSteeringController` steers using reaction wheels, RCS, and engine gimbal.
+> **Atmospheric Control Surfaces (Aero Steering):** `CookedSteeringController` automatically blends `ModuleControlSurface` / `ModuleAeroSurface` aerodynamic torque with reaction wheels, RCS, and gimbals in atmosphere (`0.0` torque in vacuum when `atmDensity <= 1e-6 kg/m³` or `q <= 1e-4 kPa`, ramping linearly to full authority between `100 Pa` and `2000 Pa`).
 
 <div class="screenshot-placeholder">
 

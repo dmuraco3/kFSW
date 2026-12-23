@@ -40,9 +40,12 @@ namespace kFSW.Executive
         private readonly List<ModuleKFSWCore> _cores = new List<ModuleKFSWCore>();
         private readonly HashSet<ModuleKFSWCore> _faultedCores = new HashSet<ModuleKFSWCore>();
         private readonly Dictionary<ModuleKFSWCore, Vessel?> _coreLastVessel = new Dictionary<ModuleKFSWCore, Vessel?>();
+        private readonly Dictionary<ModuleKFSWCore, Guid> _coreLastVesselId = new Dictionary<ModuleKFSWCore, Guid>();
         private readonly Dictionary<ModuleKFSWCore, ulong> _registeredIpcIds = new Dictionary<ModuleKFSWCore, ulong>();
         private readonly Dictionary<ModuleKFSWCore, string> _lastKnownPath = new Dictionary<ModuleKFSWCore, string>();
         private readonly Dictionary<ModuleKFSWCore, DateTime> _lastKnownWriteUtc = new Dictionary<ModuleKFSWCore, DateTime>();
+        private readonly Dictionary<ModuleKFSWCore, DateTime> _pendingWriteUtc = new Dictionary<ModuleKFSWCore, DateTime>();
+        private readonly Dictionary<ModuleKFSWCore, DateTime> _lastBlockedHotReloadWriteUtc = new Dictionary<ModuleKFSWCore, DateTime>();
         private readonly Dictionary<ModuleKFSWCore, float> _pendingReloadTime = new Dictionary<ModuleKFSWCore, float>();
 
         private ApplicationLauncherButton? _appButton;
@@ -183,11 +186,10 @@ namespace kFSW.Executive
             _cores.Clear();
             _faultedCores.Clear();
             _coreLastVessel.Clear();
+            _coreLastVesselId.Clear();
             _registeredIpcIds.Clear();
             IpcRouter.Clear();
-            _lastKnownPath.Clear();
-            _lastKnownWriteUtc.Clear();
-            _pendingReloadTime.Clear();
+            ClearAllHotReloadTracking();
             SelectedCore = null;
 
             if (Instance == this)
@@ -198,7 +200,7 @@ namespace kFSW.Executive
 
         public void RegisterCore(ModuleKFSWCore core)
         {
-            if (core == null)
+            if (core == null || core.part == null)
             {
                 return;
             }
@@ -209,7 +211,9 @@ namespace kFSW.Executive
                 _cores.Add(core);
             }
 
-            _coreLastVessel[core] = core.CurrentVessel;
+            Vessel? currentVessel = core.CurrentVessel;
+            _coreLastVessel[core] = currentVessel;
+            _coreLastVesselId[core] = currentVessel != null ? currentVessel.id : Guid.Empty;
             SyncCoreRegistration(core);
 
             if (core.IsFaultedOrBrownout)
@@ -219,42 +223,43 @@ namespace kFSW.Executive
             }
 
             if (SelectedCore == null ||
-                (core.CurrentVessel == FlightGlobals.ActiveVessel && SelectedCore.CurrentVessel != FlightGlobals.ActiveVessel))
+                (currentVessel == FlightGlobals.ActiveVessel && SelectedCore.CurrentVessel != FlightGlobals.ActiveVessel))
             {
                 SelectedCore = core;
             }
 
-            RecomputeControlAuthorityInternal(core.CurrentVessel);
+            RecomputeControlAuthorityInternal(currentVessel);
         }
 
         public void UnregisterCore(ModuleKFSWCore core)
         {
-            if (core == null)
+            if (ReferenceEquals(core, null))
             {
                 return;
             }
 
-            Vessel? vessel = core.CurrentVessel;
+            bool isAlive = core;
+            Vessel? vessel = isAlive ? core.CurrentVessel : null;
             _cores.Remove(core);
             _faultedCores.Remove(core);
             _coreLastVessel.Remove(core);
+            _coreLastVesselId.Remove(core);
             if (_registeredIpcIds.TryGetValue(core, out ulong registeredIpcId))
             {
                 IpcRouter.UnregisterCore(registeredIpcId);
                 _registeredIpcIds.Remove(core);
             }
-            else
+            else if (isAlive)
             {
                 IpcRouter.UnregisterCore(core.IpcCoreId);
             }
 
-            _lastKnownPath.Remove(core);
-            _lastKnownWriteUtc.Remove(core);
-            _pendingReloadTime.Remove(core);
+            ClearHotReloadTracking(core);
 
+            PruneDeadFaults();
             RefreshToolbarIcon();
 
-            if (SelectedCore == core)
+            if (ReferenceEquals(SelectedCore, core) || SelectedCore == core)
             {
                 SelectedCore = null;
                 EnsureValidSelection();
@@ -265,9 +270,10 @@ namespace kFSW.Executive
 
         public void OnCoreVesselChanged(ModuleKFSWCore core, Vessel? oldVessel, Vessel? newVessel)
         {
-            if (core != null)
+            if (core != null && core.part != null)
             {
                 _coreLastVessel[core] = newVessel;
+                _coreLastVesselId[core] = newVessel != null ? newVessel.id : Guid.Empty;
                 SyncCoreRegistration(core);
             }
 
@@ -333,7 +339,7 @@ namespace kFSW.Executive
             for (int i = 0; i < _cores.Count; i++)
             {
                 ModuleKFSWCore core = _cores[i];
-                if (core.CurrentVessel != vessel)
+                if (core == null || core.part == null || core.CurrentVessel != vessel)
                 {
                     continue;
                 }
@@ -370,7 +376,7 @@ namespace kFSW.Executive
             for (int i = 0; i < _cores.Count; i++)
             {
                 ModuleKFSWCore core = _cores[i];
-                if (core.CurrentVessel != vessel)
+                if (core == null || core.part == null || core.CurrentVessel != vessel)
                 {
                     continue;
                 }
@@ -474,6 +480,19 @@ namespace kFSW.Executive
             RefreshToolbarIcon();
         }
 
+        public void EnsureFaultTracked(ModuleKFSWCore core)
+        {
+            if (core == null || core.part == null || !core.IsFaultedOrBrownout)
+            {
+                return;
+            }
+
+            if (_cores.Contains(core) && _faultedCores.Add(core))
+            {
+                RefreshToolbarIcon();
+            }
+        }
+
         public void PostHudText(string message, float durationSeconds, uint style, uint rgba)
         {
             if (string.IsNullOrEmpty(message))
@@ -551,10 +570,20 @@ namespace kFSW.Executive
                     break;
 
                 case CommandKind.Load:
+                    if (!CheckTerminalArchiveCommNet(core, "LOAD"))
+                    {
+                        break;
+                    }
+
                     core.EnqueueLoad(parsed.Argument, keepState: false);
                     break;
 
                 case CommandKind.Reload:
+                    if (!CheckTerminalArchiveCommNet(core, "RELOAD"))
+                    {
+                        break;
+                    }
+
                     core.EnqueueReload(parsed.FlagKeepState);
                     break;
 
@@ -632,23 +661,98 @@ namespace kFSW.Executive
             string err = string.IsNullOrEmpty(core.LastError) ? "<none>" : core.LastError;
 
             string faultLabel = core.LastFaultKind == FaultKind.OutOfFuel ? "CycleLimitExceeded" : core.LastFaultKind.ToString();
-            core.Log(LogLevel.Host, $"CPU: {core.DisplayName} | State: {core.State} | Auth: {(core.HasControlAuthority ? "ACTIVE" : "PASSIVE")}");
+            string stateLabel = core.State == VmState.Brownout ? "BROWNOUT" : core.State.ToString();
+            string hwCaps = CapabilityGating.FormatCapabilities(core.HardwareCapabilities);
+            string capsLine = KFSWGameParameters.UnlockAllCapabilities ? $"{hwCaps} [ALL UNLOCKED]" : hwCaps;
+
+            int flashUsed = core.Flash.UsedBytes;
+            int flashQuota = core.Flash.QuotaBytes;
+            string flashQuotaText = flashQuota % 1024 == 0
+                ? FormattableString.Invariant($"{flashQuota / 1024} KiB")
+                : FormattableString.Invariant($"{flashQuota} B");
+
+            string commNetText = FormatCommNetStatus(core);
+
+            core.Log(LogLevel.Host, FormattableString.Invariant(
+                $"CPU: {core.DisplayName} (Tier {core.HardwareTier}) | State: {stateLabel} | Auth: {(core.HasControlAuthority ? "ACTIVE" : "PASSIVE")}"));
+            core.Log(LogLevel.Host, $"Caps: {capsLine}");
             core.Log(LogLevel.Host, $"Program: {prog} (sha256: {shaShort})");
-            core.Log(LogLevel.Host, $"Cycles: last={core.LastFuelUsed} peak={core.PeakFuelUsed} limit={core.FuelBudget}");
+            core.Log(LogLevel.Host, FormattableString.Invariant(
+                $"Flash: {flashUsed} B / {flashQuotaText} ({core.Flash.FileCount} file(s)) | {commNetText}"));
+            core.Log(LogLevel.Host, FormattableString.Invariant(
+                $"Cycles: last={core.LastFuelUsed} peak={core.PeakFuelUsed} limit={core.FuelBudget} cycles/tick"));
             core.Log(LogLevel.Host, $"Fault: {faultLabel} | LastError: {err}");
+        }
+
+        private static bool IsVesselConnectedHome(Vessel? vessel)
+        {
+            return vessel != null && vessel.connection != null && vessel.connection.IsConnectedHome;
+        }
+
+        private static string FormatCommNetStatus(ModuleKFSWCore core)
+        {
+            if (!KFSWGameParameters.IsKspCommNetEnabled)
+            {
+                return "CommNet: Disabled";
+            }
+
+            Vessel? targetVessel = core.CurrentVessel;
+            if (targetVessel == null)
+            {
+                return "CommNet: No vessel";
+            }
+
+            if (IsVesselConnectedHome(targetVessel))
+            {
+                double signal = targetVessel.connection != null
+                    ? TelemetryMath.ClampFinite(targetVessel.connection.SignalStrength, 0.0, 1.0)
+                    : 0.0;
+                return FormattableString.Invariant($"CommNet: HOME LINK ({signal * 100.0:F0}%)");
+            }
+
+            return "CommNet: BLACKOUT (no home link)";
+        }
+
+        private static bool CheckTerminalArchiveCommNet(ModuleKFSWCore core, string operation, bool logBlocked = true)
+        {
+            if (!KFSWGameParameters.IsKspCommNetEnabled || !KFSWGameParameters.EnforceCommNetForArchive)
+            {
+                return true;
+            }
+
+            Vessel? targetVessel = core.CurrentVessel;
+            bool isConnectedHome = IsVesselConnectedHome(targetVessel);
+            AbiError status = CommNetPolicy.CheckArchiveAccess(true, isConnectedHome);
+            if (status == AbiError.Ok)
+            {
+                return true;
+            }
+
+            if (logBlocked)
+            {
+                core.Log(
+                    LogLevel.Error,
+                    $"[ERR_NO_COMMNET] {operation} blocked: vessel has no CommNet home link (Archive requires KSC connection).");
+            }
+
+            return false;
         }
 
         private static void ExecuteCycles(ModuleKFSWCore core, ParsedCommand parsed)
         {
             if (parsed.HasNumericValue)
             {
-                core.SetFuelBudget(parsed.NumericValue);
+                if (!core.SetFuelBudget(parsed.NumericValue, out string error))
+                {
+                    core.Log(LogLevel.Error, error);
+                    return;
+                }
             }
 
             ulong limit = core.FuelBudget;
             ulong last = core.LastFuelUsed;
             double pct = limit > 0UL ? 100.0 * last / limit : 0.0;
-            core.Log(LogLevel.Host, $"Cycles: last={last} ({pct:F1}%), peak={core.PeakFuelUsed}, limit={limit}");
+            core.Log(LogLevel.Host, $"Cycles: last={last} ({pct:F1}%), peak={core.PeakFuelUsed}, limit={limit}, max={core.MaxCyclesPerTick}");
         }
 
         private static void ExecuteParts(ModuleKFSWCore core, string filter)
@@ -819,10 +923,16 @@ namespace kFSW.Executive
         {
             if (string.Equals(volume, "archive", StringComparison.OrdinalIgnoreCase))
             {
+                if (!CheckTerminalArchiveCommNet(core, "LS archive"))
+                {
+                    return;
+                }
+
                 if (!StorageAndIpcService.TryListArchiveForTerminal(
                     out string archiveDir,
                     out IReadOnlyList<StorageAndIpcService.ArchiveEntry> archiveEntries,
-                    out string error))
+                    out string error,
+                    vessel: core.CurrentVessel))
                 {
                     core.Log(LogLevel.Error, error);
                     return;
@@ -870,7 +980,16 @@ namespace kFSW.Executive
             byte[] data;
             if (parsed.FlagArchive)
             {
-                if (!StorageAndIpcService.TryReadArchiveForTerminal(parsed.Argument, out data, out string error))
+                if (!CheckTerminalArchiveCommNet(core, "CAT --archive"))
+                {
+                    return;
+                }
+
+                if (!StorageAndIpcService.TryReadArchiveForTerminal(
+                    parsed.Argument,
+                    out data,
+                    out string error,
+                    vessel: core.CurrentVessel))
                 {
                     core.Log(LogLevel.Error, error);
                     return;
@@ -1023,9 +1142,7 @@ namespace kFSW.Executive
                 string path = core.LoadedProgramPath ?? string.Empty;
                 if (!core.HotReloadEnabled || path.Length == 0 || core.State == VmState.Idle)
                 {
-                    _lastKnownPath.Remove(core);
-                    _lastKnownWriteUtc.Remove(core);
-                    _pendingReloadTime.Remove(core);
+                    ClearHotReloadTracking(core);
                     continue;
                 }
 
@@ -1050,31 +1167,73 @@ namespace kFSW.Executive
                 {
                     _lastKnownPath[core] = path;
                     _lastKnownWriteUtc[core] = writeUtc;
+                    _pendingWriteUtc.Remove(core);
                     _pendingReloadTime.Remove(core);
+                    _lastBlockedHotReloadWriteUtc.Remove(core);
                     continue;
                 }
 
-                if (writeUtc != prevWriteUtc)
+                if (writeUtc == prevWriteUtc)
                 {
-                    _lastKnownWriteUtc[core] = writeUtc;
+                    _pendingWriteUtc.Remove(core);
+                    _pendingReloadTime.Remove(core);
+                    _lastBlockedHotReloadWriteUtc.Remove(core);
+                    continue;
+                }
+
+                if (!_pendingWriteUtc.TryGetValue(core, out DateTime pendingWriteUtc) || pendingWriteUtc != writeUtc)
+                {
+                    _pendingWriteUtc[core] = writeUtc;
                     _pendingReloadTime[core] = now + HotReloadDebounceSec;
                     continue;
                 }
 
-                if (_pendingReloadTime.TryGetValue(core, out float triggerTime) && now >= triggerTime)
+                if (!_pendingReloadTime.TryGetValue(core, out float triggerTime) || now < triggerTime)
                 {
-                    if (!TryValidateWasmFileReady(path))
-                    {
-                        // Keep waiting for subsequent poll ticks until file is readable and contains valid WASM magic.
-                        _pendingReloadTime[core] = now + HotReloadDebounceSec;
-                        continue;
-                    }
-
-                    _pendingReloadTime.Remove(core);
-                    core.Log(LogLevel.Host, "Hot-reload detected file change: " + Path.GetFileName(path));
-                    core.EnqueueReload(keepState: true);
+                    continue;
                 }
+
+                if (!TryValidateWasmFileReady(path))
+                {
+                    // Keep waiting for subsequent poll ticks until file is readable and contains valid WASM magic.
+                    _pendingReloadTime[core] = now + HotReloadDebounceSec;
+                    continue;
+                }
+
+                bool alreadyLoggedBlocked = _lastBlockedHotReloadWriteUtc.TryGetValue(core, out DateTime blockedUtc) &&
+                                            blockedUtc == writeUtc;
+                if (!CheckTerminalArchiveCommNet(core, "Hot-reload", logBlocked: !alreadyLoggedBlocked))
+                {
+                    _lastBlockedHotReloadWriteUtc[core] = writeUtc;
+                    // Do not advance _lastKnownWriteUtc so hot-reload triggers automatically once CommNet link returns.
+                    continue;
+                }
+
+                _lastKnownWriteUtc[core] = writeUtc;
+                _pendingWriteUtc.Remove(core);
+                _pendingReloadTime.Remove(core);
+                _lastBlockedHotReloadWriteUtc.Remove(core);
+                core.Log(LogLevel.Host, "Hot-reload detected file change: " + Path.GetFileName(path));
+                core.EnqueueReload(keepState: true);
             }
+        }
+
+        private void ClearHotReloadTracking(ModuleKFSWCore core)
+        {
+            _lastKnownPath.Remove(core);
+            _lastKnownWriteUtc.Remove(core);
+            _pendingWriteUtc.Remove(core);
+            _pendingReloadTime.Remove(core);
+            _lastBlockedHotReloadWriteUtc.Remove(core);
+        }
+
+        private void ClearAllHotReloadTracking()
+        {
+            _lastKnownPath.Clear();
+            _lastKnownWriteUtc.Clear();
+            _pendingWriteUtc.Clear();
+            _pendingReloadTime.Clear();
+            _lastBlockedHotReloadWriteUtc.Clear();
         }
 
         private static bool TryValidateWasmFileReady(string path)
@@ -1187,13 +1346,22 @@ namespace kFSW.Executive
             HandleTopologyChanged(vessel);
 
             SelectedCore = null;
-            for (int i = 0; i < _cores.Count; i++)
+            if (vessel != null)
             {
-                if (_cores[i].CurrentVessel == vessel)
+                for (int i = 0; i < _cores.Count; i++)
                 {
-                    SelectedCore = _cores[i];
-                    break;
+                    ModuleKFSWCore core = _cores[i];
+                    if (core != null && core.part != null && core.CurrentVessel == vessel)
+                    {
+                        SelectedCore = core;
+                        break;
+                    }
                 }
+            }
+
+            if (PruneDeadFaults())
+            {
+                RefreshToolbarIcon();
             }
 
             EnsureValidSelection();
@@ -1214,10 +1382,10 @@ namespace kFSW.Executive
         {
             Vessel? toVessel = data.to != null ? data.to.vessel : null;
             Vessel? fromVessel = data.from != null ? data.from.vessel : null;
-            HandleTopologyChanged(toVessel ?? fromVessel);
+            HandleTopologyChanged(toVessel ?? fromVessel, fromVessel != toVessel ? fromVessel : null);
         }
 
-        private void HandleTopologyChanged(Vessel? hintVessel)
+        private void HandleTopologyChanged(Vessel? hintVessel, Vessel? secondaryHintVessel = null)
         {
             PruneDeadCores();
 
@@ -1227,11 +1395,16 @@ namespace kFSW.Executive
                 affectedVessels.Add(hintVessel);
             }
 
+            if (secondaryHintVessel != null)
+            {
+                affectedVessels.Add(secondaryHintVessel);
+            }
+
             ModuleKFSWCore[] coresSnapshot = _cores.ToArray();
             for (int i = 0; i < coresSnapshot.Length; i++)
             {
                 ModuleKFSWCore core = coresSnapshot[i];
-                if (core == null)
+                if (core == null || core.part == null)
                 {
                     continue;
                 }
@@ -1239,16 +1412,21 @@ namespace kFSW.Executive
                 core.SyncVesselBinding();
 
                 Vessel? currentVessel = core.CurrentVessel;
-                if (_coreLastVessel.TryGetValue(core, out Vessel? prevVessel) && prevVessel != currentVessel)
+                Guid currentVesselId = currentVessel != null ? currentVessel.id : Guid.Empty;
+                bool vesselRefChanged = _coreLastVessel.TryGetValue(core, out Vessel? prevVessel) && prevVessel != currentVessel;
+                bool vesselIdChanged = _coreLastVesselId.TryGetValue(core, out Guid prevVesselId) && prevVesselId != currentVesselId;
+
+                if (vesselRefChanged || vesselIdChanged)
                 {
                     _coreLastVessel[core] = currentVessel;
+                    _coreLastVesselId[core] = currentVesselId;
                     if (prevVessel != null)
                     {
                         affectedVessels.Add(prevVessel);
                     }
                 }
 
-                if (currentVessel != null && (hintVessel == null || currentVessel == hintVessel || prevVessel != currentVessel))
+                if (currentVessel != null && (hintVessel == null || currentVessel == hintVessel || currentVessel == secondaryHintVessel || vesselRefChanged || vesselIdChanged))
                 {
                     affectedVessels.Add(currentVessel);
                 }
@@ -1287,7 +1465,7 @@ namespace kFSW.Executive
             for (int i = _cores.Count - 1; i >= 0; i--)
             {
                 ModuleKFSWCore core = _cores[i];
-                if (core == null)
+                if (core == null || core.part == null)
                 {
                     _cores.RemoveAt(i);
                     removedAny = true;
@@ -1304,6 +1482,8 @@ namespace kFSW.Executive
                             }
                         }
 
+                        _coreLastVesselId.Remove(core);
+
                         if (_faultedCores.Remove(core))
                         {
                             faultRemoved = true;
@@ -1315,9 +1495,12 @@ namespace kFSW.Executive
                             _registeredIpcIds.Remove(core);
                         }
 
-                        _lastKnownPath.Remove(core);
-                        _lastKnownWriteUtc.Remove(core);
-                        _pendingReloadTime.Remove(core);
+                        ClearHotReloadTracking(core);
+
+                        if (ReferenceEquals(SelectedCore, core) || SelectedCore == core)
+                        {
+                            SelectedCore = null;
+                        }
                     }
                 }
             }
@@ -1356,7 +1539,10 @@ namespace kFSW.Executive
             List<ModuleKFSWCore>? dead = null;
             foreach (ModuleKFSWCore core in _faultedCores)
             {
-                if (core == null)
+                if (core == null ||
+                    core.part == null ||
+                    !_cores.Contains(core) ||
+                    !core.IsFaultedOrBrownout)
                 {
                     dead ??= new List<ModuleKFSWCore>();
                     dead.Add(core!);
@@ -1378,7 +1564,7 @@ namespace kFSW.Executive
 
         private void EnsureValidSelection()
         {
-            if (SelectedCore != null && _cores.Contains(SelectedCore))
+            if (SelectedCore != null && SelectedCore.part != null && _cores.Contains(SelectedCore))
             {
                 return;
             }
@@ -1389,9 +1575,10 @@ namespace kFSW.Executive
             {
                 for (int i = 0; i < _cores.Count; i++)
                 {
-                    if (_cores[i].CurrentVessel == active)
+                    ModuleKFSWCore core = _cores[i];
+                    if (core != null && core.part != null && core.CurrentVessel == active)
                     {
-                        SelectedCore = _cores[i];
+                        SelectedCore = core;
                         return;
                     }
                 }

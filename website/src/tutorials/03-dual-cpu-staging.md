@@ -141,7 +141,7 @@ init():                                               init():
 
 ## 6. Inspecting `Flash` Logs in the Terminal
 
-Each `kFSW` core owns an isolated **`512 KiB`** persistent `FlashVolume` (surviving quicksaves and vessel reloads). Both `upper_m6` and `booster_m6` cap their own log files at `16 KiB` (`MAX_FLASH_LOG_BYTES = 16 * 1024`).
+Each Tier 1 `kFSW` core owns an isolated **`512 KiB`** persistent `FlashVolume` (`2 MiB` on Tier 2, `8 MiB` on Tier 3), surviving quicksaves and vessel reloads. Both `upper_m6` and `booster_m6` cap their own log files at `16 KiB` (`MAX_FLASH_LOG_BYTES = 16 * 1024`).
 
 After stage separation, inspect each core in the `kFSW` terminal (using **`<`** / **`>`** in the terminal header to switch cores):
 

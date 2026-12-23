@@ -24,6 +24,7 @@ namespace kFSW.Flight
         private readonly HandleTable _handles;
         private readonly byte[] _scratch = new byte[ScratchCapacity];
         private readonly List<Orbit> _patchScratch = new List<Orbit>(MaxOrbitPatches);
+        private bool _loggedConicCareerLock;
         private bool _loggedCareerLock;
 
         public OrbitWorldService(ModuleKFSWCore core, HandleTable handles)
@@ -558,7 +559,7 @@ namespace kFSW.Flight
 
             if (desiredMode == TimeWarp.Modes.HIGH && rateIndex > 0u)
             {
-                if (!CanRailsWarp(_core.CurrentVessel))
+                if (!CanGlobalRailsWarp(_core.CurrentVessel))
                 {
                     return (long)AbiError.Unsupported;
                 }
@@ -593,7 +594,7 @@ namespace kFSW.Flight
             }
 
             TimeWarp? warp = TimeWarp.fetch;
-            if (warp == null || !CanRailsWarp(_core.CurrentVessel))
+            if (warp == null || warp.warpRates == null || !CanGlobalRailsWarp(_core.CurrentVessel))
             {
                 return (long)AbiError.Unsupported;
             }
@@ -652,6 +653,22 @@ namespace kFSW.Flight
         // -----------------------------------------------------------------
         // Helpers
         // -----------------------------------------------------------------
+
+        private static bool CanGlobalRailsWarp(Vessel? vessel)
+        {
+            if (!CanRailsWarp(vessel))
+            {
+                return false;
+            }
+
+            Vessel? active = FlightGlobals.ActiveVessel;
+            if (active != null && active != vessel && !CanRailsWarp(active))
+            {
+                return false;
+            }
+
+            return true;
+        }
 
         private static bool CanRailsWarp(Vessel? vessel)
         {
@@ -768,13 +785,7 @@ namespace kFSW.Flight
 
             if (vessel != null)
             {
-                if (!IsCareerFlightPlanningUnlocked())
-                {
-                    return AbiError.Unsupported;
-                }
-
-                PatchedConicSolver? solver = vessel.patchedConicSolver;
-                if (solver == null)
+                if (!HasConicPatches(vessel, out PatchedConicSolver? solver) || solver == null)
                 {
                     return AbiError.Unsupported;
                 }
@@ -843,6 +854,51 @@ namespace kFSW.Flight
             return false;
         }
 
+        private bool HasConicPatches(Vessel? vessel, out PatchedConicSolver? solver)
+        {
+            if (vessel == null)
+            {
+                solver = null;
+                return false;
+            }
+
+            solver = vessel.patchedConicSolver;
+            if (solver == null)
+            {
+                return false;
+            }
+
+            return IsCareerConicPatchesUnlocked();
+        }
+
+        private bool IsCareerConicPatchesUnlocked()
+        {
+            if (HighLogic.CurrentGame != null &&
+                HighLogic.CurrentGame.Mode == Game.Modes.CAREER &&
+                GameVariables.Instance != null &&
+                ScenarioUpgradeableFacilities.Instance != null)
+            {
+                float tsLevel = ScenarioUpgradeableFacilities.GetFacilityLevel(SpaceCenterFacility.TrackingStation);
+                bool unlocked = GameVariables.Instance.GetOrbitDisplayMode(tsLevel) == GameVariables.OrbitDisplayMode.PatchedConics;
+                if (!unlocked)
+                {
+                    if (!_loggedConicCareerLock)
+                    {
+                        _loggedConicCareerLock = true;
+                        string msg = $"Patched conics locked in Career mode (TrackingStation={tsLevel:F2}; requires Level 2).";
+                        _core.LogBuffer.Add(LogLevel.Warn, msg, _core.CurrentMet);
+                        Debug.Log("[kFSW] OrbitWorldService: " + msg);
+                    }
+
+                    return false;
+                }
+
+                _loggedConicCareerLock = false;
+            }
+
+            return true;
+        }
+
         private bool HasFlightPlanning(out Vessel? vessel, out PatchedConicSolver? solver)
         {
             vessel = _core.CurrentVessel;
@@ -865,7 +921,8 @@ namespace kFSW.Flight
         {
             if (HighLogic.CurrentGame != null &&
                 HighLogic.CurrentGame.Mode == Game.Modes.CAREER &&
-                GameVariables.Instance != null)
+                GameVariables.Instance != null &&
+                ScenarioUpgradeableFacilities.Instance != null)
             {
                 float tsLevel = ScenarioUpgradeableFacilities.GetFacilityLevel(SpaceCenterFacility.TrackingStation);
                 float mcLevel = ScenarioUpgradeableFacilities.GetFacilityLevel(SpaceCenterFacility.MissionControl);
@@ -876,7 +933,9 @@ namespace kFSW.Flight
                     if (!_loggedCareerLock)
                     {
                         _loggedCareerLock = true;
-                        Debug.Log($"[kFSW] OrbitWorldService: Flight planning / patched conics locked in Career mode (TrackingStation={tsLevel:F2}, MissionControl={mcLevel:F2}; requires Level 2 for both).");
+                        string msg = $"Flight planning locked in Career mode (TrackingStation={tsLevel:F2}, MissionControl={mcLevel:F2}; requires Level 2 for both).";
+                        _core.LogBuffer.Add(LogLevel.Warn, msg, _core.CurrentMet);
+                        Debug.Log("[kFSW] OrbitWorldService: " + msg);
                     }
 
                     return false;

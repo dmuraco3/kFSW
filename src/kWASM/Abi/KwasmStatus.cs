@@ -224,4 +224,25 @@ namespace kWASM.Abi
         TextSubmit = 2,
         WindowClosed = 3,
     }
+
+    /// <summary>
+    /// Hardware-tier and sandbox capability bitmask for flight computer capability gating.
+    /// </summary>
+    [Flags]
+    public enum KfswCapabilities : uint
+    {
+        None = 0,
+        RawControl = 1u << 0,
+        CookedSteering = 1u << 1,
+        OrbitSolver = 1u << 2,
+        ManeuverNodes = 1u << 3,
+        Timewarp = 1u << 4,
+        PartReflection = 1u << 5,
+        IpcRadio = 1u << 6,
+        TmrVoting = 1u << 7,
+        Tier1 = RawControl | CookedSteering,
+        Tier2 = Tier1 | OrbitSolver | ManeuverNodes | Timewarp | PartReflection,
+        Tier3 = Tier2 | IpcRadio | TmrVoting,
+        All = Tier3,
+    }
 }

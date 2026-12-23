@@ -198,6 +198,24 @@ namespace kFSW.Core
             int length,
             Func<Guid, Guid, bool>? canReachVessel = null)
         {
+            Func<Guid, Guid, AbiError>? checkVesselAccess = canReachVessel == null
+                ? null
+                : (src, dst) => canReachVessel(src, dst) ? AbiError.Ok : AbiError.NotFound;
+
+            return Send(senderCoreId, targetTag, channel, payload, offset, length, checkVesselAccess, out _);
+        }
+
+        public AbiError Send(
+            ulong senderCoreId,
+            string? targetTag,
+            uint channel,
+            byte[] payload,
+            int offset,
+            int length,
+            Func<Guid, Guid, AbiError>? checkVesselAccess,
+            out int deliveredCount)
+        {
+            deliveredCount = 0;
             if (payload == null ||
                 offset < 0 ||
                 length < 0 ||
@@ -206,6 +224,95 @@ namespace kFSW.Core
             {
                 return AbiError.InvalidArg;
             }
+
+            Guid senderVesselId;
+            string senderTag;
+            lock (_gate)
+            {
+                if (!_endpoints.TryGetValue(senderCoreId, out EndpointState? sender) || !sender.Enabled)
+                {
+                    return AbiError.InvalidArg;
+                }
+
+                senderVesselId = sender.VesselId;
+                senderTag = sender.CpuTag.Length > 0 ? sender.CpuTag : $"cpu_{senderCoreId}";
+            }
+
+            return SendCore(
+                senderCoreId,
+                senderVesselId,
+                senderTag,
+                requireRegisteredSender: true,
+                targetTag,
+                channel,
+                payload,
+                offset,
+                length,
+                checkVesselAccess,
+                out deliveredCount);
+        }
+
+        public AbiError Send(
+            ulong senderId,
+            Guid senderVesselId,
+            string? senderTag,
+            string? targetTag,
+            byte[] payload,
+            int payloadLength,
+            Func<Guid, Guid, AbiError>? checkVesselAccess,
+            out int deliveredCount)
+        {
+            deliveredCount = 0;
+            if (payload == null ||
+                payloadLength < 0 ||
+                payloadLength > payload.Length ||
+                payloadLength > MaxPayloadBytes)
+            {
+                return AbiError.InvalidArg;
+            }
+
+            lock (_gate)
+            {
+                if (_endpoints.TryGetValue(senderId, out EndpointState? registeredSender) && !registeredSender.Enabled)
+                {
+                    return AbiError.InvalidArg;
+                }
+            }
+
+            string normalizedSenderTag = NormalizeStoredTag(senderTag);
+            if (normalizedSenderTag.Length == 0)
+            {
+                normalizedSenderTag = $"cpu_{senderId}";
+            }
+
+            return SendCore(
+                senderId,
+                senderVesselId,
+                normalizedSenderTag,
+                requireRegisteredSender: false,
+                targetTag,
+                0u,
+                payload,
+                0,
+                payloadLength,
+                checkVesselAccess,
+                out deliveredCount);
+        }
+
+        private AbiError SendCore(
+            ulong senderCoreId,
+            Guid senderVesselId,
+            string senderTag,
+            bool requireRegisteredSender,
+            string? targetTag,
+            uint channel,
+            byte[] payload,
+            int offset,
+            int length,
+            Func<Guid, Guid, AbiError>? checkVesselAccess,
+            out int deliveredCount)
+        {
+            deliveredCount = 0;
 
             if (targetTag != null && ContainsInvalidTagChars(targetTag))
             {
@@ -219,19 +326,22 @@ namespace kFSW.Core
             }
 
             bool isBroadcast = trimmedTarget.Length == 0;
-            Guid senderVesselId;
-            string senderTag;
             List<CandidateTarget> candidates;
 
             lock (_gate)
             {
-                if (!_endpoints.TryGetValue(senderCoreId, out EndpointState? sender) || !sender.Enabled)
+                if (_endpoints.TryGetValue(senderCoreId, out EndpointState? sender))
+                {
+                    if (!sender.Enabled)
+                    {
+                        return AbiError.InvalidArg;
+                    }
+                }
+                else if (requireRegisteredSender)
                 {
                     return AbiError.InvalidArg;
                 }
 
-                senderVesselId = sender.VesselId;
-                senderTag = sender.CpuTag.Length > 0 ? sender.CpuTag : $"cpu_{senderCoreId}";
                 candidates = new List<CandidateTarget>(_endpoints.Count);
 
                 foreach (KeyValuePair<ulong, EndpointState> kvp in _endpoints)
@@ -259,21 +369,33 @@ namespace kFSW.Core
             candidates.Sort((a, b) => a.CoreId.CompareTo(b.CoreId));
 
             List<ulong> reachableTargets = new List<ulong>(candidates.Count);
+            AbiError bestBlockedError = AbiError.Ok;
             for (int i = 0; i < candidates.Count; i++)
             {
                 CandidateTarget candidate = candidates[i];
                 bool sameVessel = senderVesselId != Guid.Empty && candidate.VesselId == senderVesselId;
-                bool reachable = sameVessel ||
-                                 (canReachVessel != null && canReachVessel(senderVesselId, candidate.VesselId));
-                if (reachable)
+                if (sameVessel)
                 {
                     reachableTargets.Add(candidate.CoreId);
+                    continue;
+                }
+
+                AbiError access = checkVesselAccess != null
+                    ? checkVesselAccess(senderVesselId, candidate.VesselId)
+                    : AbiError.NotFound;
+                if (access == AbiError.Ok)
+                {
+                    reachableTargets.Add(candidate.CoreId);
+                }
+                else
+                {
+                    bestBlockedError = SelectHigherPriorityBlockedError(bestBlockedError, access);
                 }
             }
 
             if (reachableTargets.Count == 0)
             {
-                return AbiError.NotFound;
+                return bestBlockedError != AbiError.Ok ? bestBlockedError : AbiError.NotFound;
             }
 
             int delivered = 0;
@@ -281,7 +403,14 @@ namespace kFSW.Core
 
             lock (_gate)
             {
-                if (!_endpoints.TryGetValue(senderCoreId, out EndpointState? sender) || !sender.Enabled)
+                if (_endpoints.TryGetValue(senderCoreId, out EndpointState? sender))
+                {
+                    if (!sender.Enabled)
+                    {
+                        return AbiError.InvalidArg;
+                    }
+                }
+                else if (requireRegisteredSender)
                 {
                     return AbiError.InvalidArg;
                 }
@@ -316,12 +445,48 @@ namespace kFSW.Core
                 }
             }
 
+            deliveredCount = delivered;
+
             if (delivered == 0 && fullCount > 0)
             {
                 return AbiError.StorageFull;
             }
 
-            return delivered == 0 ? AbiError.NotFound : AbiError.Ok;
+            if (delivered == 0)
+            {
+                return bestBlockedError != AbiError.Ok ? bestBlockedError : AbiError.NotFound;
+            }
+
+            return AbiError.Ok;
+        }
+
+        private static AbiError SelectHigherPriorityBlockedError(AbiError current, AbiError candidate)
+        {
+            if (current == AbiError.Ok)
+            {
+                return candidate;
+            }
+
+            return GetBlockedErrorPriority(candidate) > GetBlockedErrorPriority(current)
+                ? candidate
+                : current;
+        }
+
+        private static int GetBlockedErrorPriority(AbiError error)
+        {
+            switch (error)
+            {
+                case AbiError.CapabilityUnsupported:
+                    return 4;
+                case AbiError.NoCommNet:
+                    return 3;
+                case AbiError.NotFound:
+                    return 1;
+                case AbiError.Ok:
+                    return 0;
+                default:
+                    return 2;
+            }
         }
 
         public bool TryPeek(ulong receiverCoreId, out IpcMessage? message)

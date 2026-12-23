@@ -27,7 +27,7 @@ During KSP persistence (`OnSave`), `StatePersistence.GetSaveAction` chooses a st
 
 ### Additional Save Rules
 
-- **Virtual Flash (`FLASH_FILE` nodes):** Every file in a core's `512 KiB` Flash volume is serialized as a `FLASH_FILE` child `ConfigNode` (`path` + Base64 `data`), with **up to `512` files restored per core on load** (`MaxFlashFileNodes = 512`, logging a warning and ignoring excess).
+- **Virtual Flash (`FLASH_FILE` nodes):** Every file in a core's isolated Flash volume (`512 KiB` / `2 MiB` / `8 MiB` by hardware tier) is serialized as a `FLASH_FILE` child `ConfigNode` (`path` + Base64 `data`), with **up to `512` files restored per core on load** (`MaxFlashFileNodes = 512`, logging a warning and ignoring excess).
 - **If `kfsw_save_state` fails during `OnSave`:** (for example, if the guest payload exceeds `262,144` bytes) kFSW logs an error, posts a red HUD warning (`kFSW save failed ... — snapshot may be stale`), and keeps the last cached snapshot rather than crashing KSP's save serializer.
 - **Restoring on `OnLoad` → `OnStart`:**
   - If the saved `vmState` was `FAULTED`, the core restores directly into `FAULTED` and re-raises the fault alert; recover with `RELOAD` or `REBOOT`.

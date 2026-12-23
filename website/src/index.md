@@ -66,7 +66,7 @@ Traditional KSP scripting tools interpret dynamic scripts line-by-line inside Un
 | **M4** | `CookedSteeringController` (`ITorqueProvider` + `vessel.MOI` cascaded PID), `kRust` steering helpers, hands-free Kerbin orbit | <span class="status-badge badge-live">Live</span> |
 | **M5** | Full kOS World API (38 host imports): generational `HandleTable`, parts, orbits, conic patches, targets, maneuver nodes, `VECDRAW`, timewarp | <span class="status-badge badge-live">Live</span> |
 | **M6** | Cooperative `krust::task` (`async`/`.await`, `wait_until`, `join!`, `select!`), 512 KiB persistent `FlashVolume`, `IpcRouter` multi-CPU bus | <span class="status-badge badge-live">Live</span> |
-| **M7** | Career hardware tiers (Tier 1/2/3 parts, `UnlockAllCapabilities`), CommNet enforcement, aero spaceplane steering, `host_addon_call` | <span class="status-badge badge-soon">Coming Soon</span> |
+| **M7** | Career hardware tiers (`kFSW-125`/`-R`, `kFSW-250`, `kFSW-900`), `Capability Gating` & CommNet difficulty settings, `ModuleControlSurface` aero steering, `host_addon_call` | <span class="status-badge badge-live">Live</span> |
 | **M8** | User-programmable custom in-game GUIs (ungated on all tiers) & live `Texture2D` telemetry plots | <span class="status-badge badge-soon">Coming Soon</span> |
 | **M9** | Toggleable Cosmic Radiation Bit-Flips (`SimulateCosmicSEU`) & 3-CPU 2-of-3 TMR Voting Groups | <span class="status-badge badge-soon">Coming Soon</span> |
 

@@ -4,7 +4,7 @@
 
 **Repository:** `https://github.com/dmuraco3/kFSW`  
 **Target Platform:** Kerbal Space Program 1.12.5 (`Unity 2019.4.18f1 LTS` / Mono / `.NET Framework 4.7.2`)  
-**Last Updated:** 2026-12-23 (post-Milestone 6, commit `d5df724`)
+**Last Updated:** 2026-12-23 (Milestone 7 implemented; pending live `C:\KSP_Dev` verification)
 
 ---
 
@@ -20,19 +20,45 @@
 | **M4** | **Done** | `311ea7e` | `CookedSteeringController` (`ITorqueProvider` + `vessel.MOI` cascaded PID), `kRust` steering helpers, `gravity_turn_m4.wasm` (verified live in KSP: **85.88 km × 83.26 km** hands-free orbit!) |
 | **M5** | **Done** | `c48feaf` | Full kOS World API (38 host imports): generational `HandleTable`, `PartWorldService`, `OrbitWorldService`, `TargetAndVisualService` (`VECDRAW`), `kRust` RAII handles, `mun_transfer_m5.wasm` (verified live in KSP: hands-free Kerbin → Mun orbit!) |
 | **M6** | **Done** | `d5df724` | `krust::task` cooperative `async`/`.await` executor (`wait_until`, `wait_for_duration`, `sleep_ut`, `join!`, `select!`), `FlashVolume` (512 KiB), `IpcRouter` multi-CPU bus, `TAG`/`LS`/`CAT`/`RM` terminal commands, `upper_m6.wasm` + `booster_m6.wasm` |
-| **M7** | **Next** | — | Career Tiers (Tier 1/2/3 parts: 512 KiB / 2 MiB / 8 MiB Flash, `cyclesPerTick`, capability gating + `UnlockAllCapabilities`), CommNet enforcement, Aero spaceplane steering, `host_addon_call`, lifecycle hardening, cross-platform CI |
+| **M7** | **Implemented** *(pending live `C:\KSP_Dev` verification)* | — | Tiered hardware parts (`T1`/`T2`/`T3` 512 KiB / 2 MiB / 8 MiB Flash, `cyclesPerTick`, capability bitmask + `KFSWGameParameters`), CommNet enforcement, Aero spaceplane `ModuleControlSurface` steering, `host_addon_call` (802), lifecycle hardening, cross-platform CI |
 | **M8** | Planned | — | **Stretch Goal 1:** User-programmable custom in-game GUIs (ungated on all tiers, shared `InputLockManager`) & 10–20 Hz `Texture2D` live telemetry plots |
 | **M9** | Planned | — | **Stretch Goal 2:** Toggleable Cosmic Radiation Bit-Flips (`SimulateCosmicSEU`) & 3-CPU 2-of-3 TMR Voting Groups (quorum-deduplicated host imports + peer state-copy scrub) |
 
 ### Current Automated Test Baseline (All 0 Warnings, 0 Errors)
-- `src/kRust` (`cargo test --workspace`): **89 / 89 passed** (`no_std + alloc` `postcard` check also green)
-- `src/kWASM.Native` (`cargo test`): **15 / 15 passed**
-- `src/kWASM.Tests` (`dotnet test`): **196 / 196 passed**
-- **Total:** **300 / 300 tests green**
+- `src/kRust` (`cargo test --workspace`): **90 / 90 passed** (`no_std + alloc` `postcard` & `wasm32-unknown-unknown` verified; 0 warnings, 0 errors)
+- `src/kWASM.Native` (`cargo test`): **17 / 17 passed** (0 warnings, 0 errors)
+- `src/kWASM.Tests` (`dotnet test`): **309 / 309 passed** (0 warnings, 0 errors; +113 new test cases across `M7CareerTests.cs`, `AddonRegistryTests.cs`, `LifecycleStressTests.cs`)
+- `kWASM` (`net472;net8.0`, zero `netstandard` ref) & `kFSW` (`net472`, deployed to `C:\KSP_Dev`): **0 warnings, 0 errors**
+- Native binary parity: `GameData/kFSW/Plugins/PluginData/x86_64/kwasm_native.dll` SHA-256 matches `target/release/kwasm_native.dll` (`D262AA6AC7D1CB15FE5AFED08A7FBD3082A379CF59323EDD0CCA5172D0A29987`), exports `kwasm_module_get_env_imports`
+- **Total:** **416 / 416 tests green**
 
 ---
 
 ## 2. Changelog
+
+### 2026-12-23 — Milestone 7 (Implemented; Pending Live `C:\KSP_Dev` Verification)
+- **Tiered Standalone Hardware Parts:**
+  - Tier 1: `kfsw_core_125` & `kfsw_core_radial` (512 KiB Flash, 100k `cyclesPerTick`, `flightControl`).
+  - Tier 2: `kfsw_core_t2_125` (2 MiB Flash, 500k `cyclesPerTick`, `precisionEngineering`).
+  - Tier 3: `kfsw_core_t3_250` (2.5m `probeStackLarge`, 8 MiB Flash, 2M `cyclesPerTick`, `largeUnmanned`).
+- **Capability Gating & Hardware Ceilings:**
+  - Implemented `KfswCapabilities` bitmask (`COOKED_STEERING` unlocked at Tier 1; `CUSTOM_GUI` never tech-gated), load-time import inspection (`kwasm_module_get_env_imports` + `CapabilityGating.CheckModuleImports`), runtime import/control-mode gating (`ERR_CAPABILITY_UNSUPPORTED = -10`), and a `MaxCyclesPerTick` hardware ceiling on `CYCLES <n>` that cannot be bypassed by edited saves or `UnlockAllCapabilities`.
+- **Difficulty Settings & Career Building Guards:**
+  - Added `KFSWGameParameters` (`GameParameters.CustomParameterNode`) with `CapabilityGatingMode` (`AutoByGameMode` / `AlwaysUnlockAll` / `AlwaysEnforceTiers`, IL-verified to render cleanly via `DifficultyOptionsMenu.CreateDifficultWindow()` slider), `enforceCommNetForArchive`, and `enforceCommNetForRadioIpc`.
+  - Split Career building-unlock guards cleanly in `OrbitWorldService`: conic patches require Tracking Station Lv2 (`PatchedConics`); maneuver nodes require both Tracking Station Lv2 and Mission Control Lv2 (`UnlockedFlightPlanning`), with a `ScenarioUpgradeableFacilities.Instance != null` guard.
+- **EC Power Draw & `BROWNOUT` Hardening:**
+  - Enforced `0 EC/s` when `IDLE` or `FAULTED`, added small-probe recovery cap, `coreEnabled` toggle & `HALT` support in `Brownout`, and preserved the fault icon across vessel unload/reload.
+- **CommNet Signal & Blackout Enforcement:**
+  - Enforced CommNet connectivity in `CommNetPolicy`, `StorageAndIpcService`, `IpcRouter` (`AbiError` overload), terminal `LOAD`/`RELOAD`/`LS archive`/`CAT --archive`, and `PollHotReload`, while keeping local Flash and same-vessel wired IPC always available. Uses cached typed delegates (`AreConnected`/`FindPath`) and a reused `CommPath` scratch buffer (zero per-call reflection or allocations).
+- **`host_addon_call` (802) Extension Registry:**
+  - Added `Core.AddonCallRegistry`, `Flight.AddonRegistry`, `KFSWHostDispatcher.HandleAddonCall`, and `krust` `FlightContext::addon_call` + `MockFlightContext` with a 256 KiB payload limit.
+- **Aerodynamic `ModuleControlSurface` Steering:**
+  - Added aerodynamic control-surface torque steering in `CookedSteeringController` + `CookedSteeringMath` (vacuum cutoff, Q ramp, `|authorityLimiter|` up to 150%, `ignorePitch/Yaw/Roll`, `deploy`/`ShieldedFromAirstream` guards) while keeping the `ModuleReactionWheel.operational` fix intact.
+- **Lifecycle Hardening & Stress Tests:**
+  - Added `onUndock`/`onStageSeparation`/`onVesselChange`/`onPartCouple` handling, vessel-ownership checks in `IsHandleTargetAlive`, IPC vessel ID sync, unload/reload and warp-exit handling, plus `M7CareerTests.cs`, `AddonRegistryTests.cs`, and `LifecycleStressTests.cs` (+113 `.NET` tests).
+- **Cross-Platform CI & Native Build Scripts:**
+  - Added `.github/workflows/ci.yml` (Windows x64, Linux x64, macOS `x86_64-apple-darwin` Rosetta 2, `kRust`, `kWASM`/`kWASM.Tests`) alongside `scripts/build-native.ps1` and `scripts/build-native.sh`.
+- **Deployment Status:** Code, builds, and automated tests are complete and deployed to `C:\KSP_Dev` (live in-game verification pending; stale `C:\KSP_Dev\GameData\kFSW\Parts\kfsw_core_t3_125.cfg` requires manual removal).
 
 ### 2026-12-23 — Public Documentation Site (`website/`)
 - Added the public `mdBook` documentation site in `website/` (`book.toml` with `navy` theme, search, and `site-url = "/kFSW/"`), targeting `https://dmuraco3.github.io/kFSW/`.
@@ -82,7 +108,9 @@
 - **Heavy Off-Tick Compute (Not on Current Roadmap):** Running heavy numerical optimization (MPC/convex solvers) or onboard neural nets should be explored later as an async background coprocessor thread or external WebSocket/RPC bridge rather than blocking the 50 Hz `FixedUpdate()` loop (`ARCHITECTURE.md` §2.3).
 - **SpaceX Booster Landings & KSP Physics Bubble:** `kFSW`'s multi-CPU + IPC + non-active vessel staging supports automated booster landings; stock KSP unloads unfocused vessels `> 2.25 km` away below `23 km` altitude, so full simultaneous upper-stage + booster landings pair naturally with **FMRS** or **Physics Range Extender (PRE)**.
 - **`mun_transfer_m5` Auto-Staging:** Intentionally omitted so the user can implement it as a personal `kRust` exercise.
-- **M4/M7 Actuator Note:** `ModuleControlSurface` aero torque is intentionally excluded in M4 and scheduled for M7's spaceplane/aero steering pass.
+- **M4/M7 Actuator Note:** M4 excluded `ModuleControlSurface` aero torque; M7 adds aerodynamic control-surface torque steering in `CookedSteeringController` + `CookedSteeringMath` (vacuum cutoff, Q ramp, `|authorityLimiter|` up to 150%, `ignorePitch/Yaw/Roll`, `deploy`/`ShieldedFromAirstream` guards) alongside the `ModuleReactionWheel.operational` fix.
+- **KSP 1.12.5 Difficulty UI & `SetDifficultyPreset` Quirk (M7):** `GameParameters.CustomParameterNode.SetDifficultyPreset` runs while `HighLogic.CurrentGame` is `null` during New Game creation (never dereference `HighLogic.CurrentGame` inside `SetDifficultyPreset`), and `DifficultyOptionsMenu.CreateDifficultWindow()` supports contiguous `enum` fields via `DialogGUISlider` (IL-verified for `KFSWGameParameters.CapabilityGatingMode`).
+- **Pending `C:\KSP_Dev` Manual Cleanup (M7):** Before running live M7 verification in `C:\KSP_Dev`, manually delete the stale `C:\KSP_Dev\GameData\kFSW\Parts\kfsw_core_t3_125.cfg` part file (replaced by `kfsw_core_t3_250.cfg`).
 
 ---
 

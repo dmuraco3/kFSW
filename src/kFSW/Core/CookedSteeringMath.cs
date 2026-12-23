@@ -36,6 +36,74 @@ namespace kFSW.Core
         public const double MinStoppingTimeS = 0.1;
         public const double MaxStoppingTimeS = 20.0;
         public const double KspToSiScale = 1000.0;
+        public const double DefaultMinAeroQPa = 100.0;
+        public const double DefaultFullAeroQPa = 2000.0;
+        public const double VacuumAtmDensityThresholdKgM3 = 1e-6;
+        public const double VacuumDynamicPressureThresholdKPa = 1e-4;
+
+        /// <summary>
+        /// Computes a smooth <c>[0, 1]</c> aerodynamic control-surface authority factor from atmospheric density
+        /// and dynamic pressure. Returns strictly <c>0.0</c> in vacuum (<c>atmDensityKgM3 &lt;= 1e-6</c> or
+        /// <c>dynamicPressureKPa &lt;= 1e-4</c>) and linearly fades in between <paramref name="minQPa"/> and
+        /// <paramref name="fullQPa"/>.
+        /// </summary>
+        public static double ComputeControlSurfaceAuthorityFactor(
+            double atmDensityKgM3,
+            double dynamicPressureKPa,
+            double minQPa = DefaultMinAeroQPa,
+            double fullQPa = DefaultFullAeroQPa)
+        {
+            double rho = TelemetryMath.SafeDouble(atmDensityKgM3);
+            double qKPa = TelemetryMath.SafeDouble(dynamicPressureKPa);
+            if (rho <= VacuumAtmDensityThresholdKgM3 || qKPa <= VacuumDynamicPressureThresholdKPa)
+            {
+                return 0.0;
+            }
+
+            double qPa = qKPa * 1000.0;
+            double low = Math.Max(0.0, TelemetryMath.SafeDouble(minQPa));
+            double high = TelemetryMath.SafeDouble(fullQPa);
+            if (high <= low)
+            {
+                return qPa >= low ? 1.0 : 0.0;
+            }
+
+            if (qPa <= low)
+            {
+                return 0.0;
+            }
+
+            if (qPa >= high)
+            {
+                return 1.0;
+            }
+
+            return (qPa - low) / (high - low);
+        }
+
+        /// <summary>
+        /// Combines base non-aerodynamic torque (<paramref name="baseTorqueFrdNm"/>) with aerodynamic
+        /// control-surface torque (<paramref name="aeroTorqueFrdNm"/>) scaled by <paramref name="aeroAuthorityFactor"/>
+        /// (clamped to <c>[0, 1]</c>). All components are sanitized to finite non-negative magnitudes in <c>N*m</c>.
+        /// </summary>
+        public static Vec3d CombineActuatorTorqueFrdNm(
+            in Vec3d baseTorqueFrdNm,
+            in Vec3d aeroTorqueFrdNm,
+            double aeroAuthorityFactor)
+        {
+            double factor = TelemetryMath.ClampFinite(aeroAuthorityFactor, 0.0, 1.0);
+            double bx = Math.Max(TelemetryMath.SafeDouble(baseTorqueFrdNm.X), 0.0);
+            double by = Math.Max(TelemetryMath.SafeDouble(baseTorqueFrdNm.Y), 0.0);
+            double bz = Math.Max(TelemetryMath.SafeDouble(baseTorqueFrdNm.Z), 0.0);
+            double ax = Math.Max(TelemetryMath.SafeDouble(aeroTorqueFrdNm.X), 0.0);
+            double ay = Math.Max(TelemetryMath.SafeDouble(aeroTorqueFrdNm.Y), 0.0);
+            double az = Math.Max(TelemetryMath.SafeDouble(aeroTorqueFrdNm.Z), 0.0);
+
+            return new Vec3d(
+                bx + (ax * factor),
+                by + (ay * factor),
+                bz + (az * factor));
+        }
 
         /// <summary>
         /// Converts a KSP <c>ReferenceTransform</c> torque magnitude vector <c>(x=pitch, y=roll, z=yaw)</c> in <c>kN*m</c>

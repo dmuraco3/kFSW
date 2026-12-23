@@ -19,7 +19,7 @@ Build any standard two-stage rocket in the VAB with:
 1. **Upper Stage:** A lightweight orbital stage (probe core or pod, fuel tank, vacuum-friendly engine such as a Terrier, plus a `kFSW-125 Inline Flight Computer` from the **Control** category).
    - Part ID: `kfsw_core_125` (`kFSW-125 Inline Flight Computer`)
    - Internal battery: `50` ElectricCharge (`0.05` EC/s draw while active, `0` EC/s while `IDLE`)
-   - Default CPU budget: `2,000,000` `cyclesPerTick`
+   - Default CPU budget: `100,000` `cyclesPerTick` (Tier 1; `512 KiB` Flash)
 2. **Booster Stage:** A decoupler beneath the upper stage, booster tank, and a high-TWR atmospheric engine (such as a Swivel or Reliant) for liftoff TWR around `1.4–1.8`.
 3. **Control Authority:** Ensure your stages have gimballed engines or reaction wheels so `CookedSteeringController` has torque authority throughout coast and circularization.
 

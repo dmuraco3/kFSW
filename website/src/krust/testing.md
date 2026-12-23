@@ -41,6 +41,9 @@ You do **not** need to boot KSP to verify your flight software. `krust` ships wi
 | `push_mock_ipc` | `pub fn push_mock_ipc(&mut self, sender: &str, channel: u32, data: &[u8])` | Enqueues an incoming IPC message for `ctx.ipc().recv()` / `recv_into()`. Empty/whitespace `sender` defaults to `"cpu_mock"`. |
 | `mock_ipc_outbox` | `pub fn mock_ipc_outbox(&self) -> &[(String, u32, Vec<u8>)]` | Inspects `(target_tag, channel, payload)` messages sent via `ctx.ipc().send(...)`. |
 | `clear_mock_ipc_outbox` | `pub fn clear_mock_ipc_outbox(&mut self)` | Clears recorded outbound IPC messages. |
+| `register_addon_handler` | `pub fn register_addon_handler(&mut self, addon_id: u32, handler: impl Fn(u32, &[u8], &mut [u8]) -> Result<usize, AbiError> + 'static)` | Registers a mock handler for `ctx.addon_call(addon_id, op_id, input, out)` (overwrites any previous handler for `addon_id`). |
+| `unregister_addon_handler` | `pub fn unregister_addon_handler(&mut self, addon_id: u32) -> bool` | Removes the mock handler for `addon_id`, returning `true` if one was present. |
+| `clear_addon_handlers` | `pub fn clear_addon_handlers(&mut self)` | Clears all registered mock addon handlers. |
 | `live_handle_count` | `pub fn live_handle_count(&self) -> usize` | Returns the number of currently live RAII handles (`Part`, `PartModule`, `Body`, `Vessel`, `ManeuverNode`, `VecDraw`, `Target`). |
 | `released_handles` | `pub fn released_handles(&self) -> Vec<u64>` | Returns the raw IDs of all handles released via `Drop` (or explicit destroy). |
 

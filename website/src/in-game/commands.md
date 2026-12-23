@@ -42,10 +42,12 @@ The kFSW terminal processes commands in two layers:
 ### `STATUS`
 `STATUS` *(takes no arguments)*
 
-Prints a four-line diagnostic summary for the selected core:
-- CPU display name, current `VmState`, and control authority (`ACTIVE` or `PASSIVE`).
+Prints a multi-line diagnostic summary for the selected core:
+- CPU display name, hardware tier (`Tier 1`–`3`), current `VmState`, and control authority (`ACTIVE` or `PASSIVE`).
+- Effective hardware capabilities (`Caps:`, appending `[ALL UNLOCKED]` when `Capability Gating` unlocks all).
 - Full loaded program path and 12-character SHA-256 prefix.
-- Last tick cycles, peak cycles since load/reboot, and configured cycle limit.
+- Flash usage vs. tier quota and live CommNet link state (`HOME LINK`, `BLACKOUT`, or `Disabled`).
+- Last tick cycles, peak cycles since load/reboot, and configured `cycles/tick` limit.
 - `LastFaultKind` (`CycleLimitExceeded` when `OutOfFuel`) and `LastError`.
 
 ### `LOAD`
@@ -54,7 +56,8 @@ Prints a four-line diagnostic summary for the selected core:
 Loads and starts a `.wasm` module (max `16 MiB`, validated for the `\0asm` magic header) from scratch (`kfsw_init`, `500,000` emergency cycles).
 - **Relative paths** resolve inside the active Archive directory; `.wasm` extension is optional if unambiguous (e.g., `LOAD gravity_turn_m4` or `LOAD gravity_turn_m4.wasm`). Quote paths containing spaces (`LOAD "my flight.wasm"`).
 - **Absolute paths** can load directly from anywhere on disk.
-- **Failure Safety:** If a healthy VM is already running and the new `LOAD` fails (missing file, bad WASM, or `kfsw_init` trap), kFSW logs an error and **keeps the existing program running** rather than faulting. If no healthy VM exists, the core transitions to `FAULTED` (`LoadError`).
+- **CommNet & Capability Checks:** When `CommNet Required for Archive` and KSP CommNet are enabled, relative Archive loads require a KSC home link (`ERR_NO_COMMNET`). Modules whose `"env"` imports exceed the core's effective hardware capabilities are rejected before instantiation with a tier diagnostic.
+- **Failure Safety:** If a healthy VM is already running and the new `LOAD` fails (missing file, bad WASM, missing capability, or `kfsw_init` trap), kFSW logs an error and **keeps the existing program running** rather than faulting. If no healthy VM exists, the core transitions to `FAULTED` (`LoadError`).
 
 ### `RELOAD`
 `RELOAD [--keep-state|--clean]`
@@ -90,8 +93,8 @@ Triggers the two-stage fail-safe abort sequence:
 ### `CYCLES`
 `CYCLES [limit]`
 
-- With no argument: prints `last=<N> (<pct>%), peak=<P>, limit=<L>`.
-- With a positive integer `limit` (e.g., `CYCLES 4000000`): updates the per-tick cycle limit (`cyclesPerTick`) immediately and persists it to the part module. Zero or non-numeric values are rejected.
+- With no argument: prints `Cycles: last=<N> (<pct>%), peak=<P>, limit=<L>, max=<M>`.
+- With a positive integer `limit` (e.g., `CYCLES 250000`): updates the per-tick cycle limit (`cyclesPerTick`) immediately and persists it to the part module. Zero, non-numeric values, and values exceeding the hardware tier's ceiling (`100,000` on Tier 1, `500,000` on Tier 2, `2,000,000` on Tier 3) are rejected.
 
 ---
 
@@ -149,14 +152,14 @@ Prints a six-line snapshot of the core's latest sampled `TelemetryFrame`:
 ### `LS`
 `LS [flash|archive]`
 
-- `LS` or `LS flash` *(default)*: Lists files and byte sizes on this CPU's isolated virtual Flash volume alongside total used bytes and quota (e.g., `Flash: 2 file(s), 418 B / 512 KiB`).
-- `LS archive`: Lists all visible files (both `.wasm` and data files) and byte sizes recursively inside the configured Archive directory (excluding hidden/system/temp files).
+- `LS` or `LS flash` *(default)*: Lists files and byte sizes on this CPU's isolated virtual Flash volume alongside total used bytes and tier quota (e.g., `Flash: 2 file(s), 418 B / 512 KiB`, or `2048 KiB` / `8192 KiB` on Tier 2/3). Always accessible even during CommNet blackout.
+- `LS archive`: Lists all visible files (both `.wasm` and data files) and byte sizes recursively inside the configured Archive directory (excluding hidden/system/temp files). Blocked with `ERR_NO_COMMNET` during CommNet blackout when `CommNet Required for Archive` is enabled.
 
 ### `CAT`
 `CAT <path> [--archive]`
 
 Prints a UTF-8 text file to the terminal log:
-- Defaults to virtual **Flash**; pass `--archive` to read from the host **Archive** directory instead.
+- Defaults to virtual **Flash** (always accessible offline); pass `--archive` to read from the host **Archive** directory instead (subject to `CommNet Required for Archive`).
 - **Safety Caps:** Payloads larger than **`8,192` bytes (`8 KiB`)** are truncated with `... [truncated, <total> B total]`. Control characters are stripped and `<`/`>` are escaped so they never render as Unity rich text.
 - **Binary & `.wasm` Skip:** Any `.wasm` file or payload containing NUL bytes (`0x00`) or >10% control bytes is skipped with:
   `Binary file (<N> B) — use LOAD for .wasm or inspect externally.`

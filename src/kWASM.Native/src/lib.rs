@@ -20,9 +20,9 @@ use wasmi::{
 use abi::{
     ControlCommand, KwasmCaller, KwasmHostCallbacks, TelemetryFrame, ABI_VERSION_CURRENT,
     ABI_VERSION_MAJOR_MASK, CMD_INPUT_MAX, CMD_SIZE, DEFAULT_MAX_MEMORY_BYTES,
-    DEFAULT_TABLE_ELEMENTS, ERR_CAPABILITY_UNSUPPORTED, ERR_INTERNAL, ERR_INVALID_ARG,
-    INIT_FUEL_BUDGET, KWASM_MISSING_EXPORT, KWASM_OK, KWASM_OUT_OF_FUEL, KWASM_REENTRANT,
-    KWASM_TRAP, SCHEMA_SLOT_SIZE, SCRATCH_SIZE, TLM_SIZE,
+    DEFAULT_TABLE_ELEMENTS, ERR_BUFFER_TOO_SMALL, ERR_CAPABILITY_UNSUPPORTED, ERR_INTERNAL,
+    ERR_INVALID_ARG, INIT_FUEL_BUDGET, KWASM_MISSING_EXPORT, KWASM_OK, KWASM_OUT_OF_FUEL,
+    KWASM_REENTRANT, KWASM_TRAP, SCHEMA_SLOT_SIZE, SCRATCH_SIZE, TLM_SIZE,
 };
 use imports::HostState;
 
@@ -595,6 +595,55 @@ pub unsafe extern "C" fn kwasm_module_free(module: *mut KwasmModule) {
             drop(unsafe { Box::from_raw(module) });
         }
     }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kwasm_module_get_env_imports(
+    module: *const KwasmModule,
+    out_ptr: *mut u8,
+    out_cap: u32,
+    out_len: *mut u32,
+) -> i32 {
+    catch_ffi_i32(ptr::null_mut(), 0, || {
+        if module.is_null() || out_len.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        if out_cap > 0 && out_ptr.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        // SAFETY: `module` was checked non-null and caller guarantees it points to a valid `KwasmModule`.
+        let module_ref = unsafe { &*module };
+        let mut seen = std::collections::HashSet::new();
+        let mut joined = String::new();
+        for import in module_ref.module.imports() {
+            if import.module() == "env" && seen.insert(import.name()) {
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(import.name());
+            }
+        }
+
+        let bytes = joined.as_bytes();
+        let Ok(total_len) = u32::try_from(bytes.len()) else {
+            return ERR_INTERNAL;
+        };
+        // SAFETY: `out_len` was checked non-null and caller guarantees it is writable.
+        unsafe {
+            *out_len = total_len;
+        }
+
+        if out_ptr.is_null() || (out_cap as usize) < bytes.len() {
+            return ERR_BUFFER_TOO_SMALL;
+        }
+
+        if !bytes.is_empty() {
+            // SAFETY: `out_ptr` is non-null and caller guarantees at least `out_cap >= bytes.len()` writable bytes.
+            let dst = unsafe { slice::from_raw_parts_mut(out_ptr, bytes.len()) };
+            dst.copy_from_slice(bytes);
+        }
+        KWASM_OK
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -2692,5 +2741,253 @@ mod tests {
         assert_eq!(status, ERR_INTERNAL);
         assert_eq!(cmd.struct_size, CMD_SIZE);
         assert_eq!(cmd.throttle, 0.0);
+    }
+
+    #[test]
+    fn kwasm_module_get_env_imports_size_query_copy_dedup_and_nulls() {
+        let wat_empty = format!(
+            r#"
+            (module
+                (import "other" "ignored_fn" (func (result i32)))
+                (memory (export "memory") 6)
+                (func (export "kfsw_abi_version") (result i32) (i32.const 0x00010000))
+                {ALLOC_WAT}
+                (func (export "kfsw_init") (result i32) (i32.const 0))
+                (func (export "kfsw_tick") (param i32) (param i32) (result i32) (i32.const 0))
+            )"#
+        );
+        let wat_imports = format!(
+            r#"
+            (module
+                (import "other" "ignored_fn" (func (result i32)))
+                (import "env" "host_log" (func (param i32 i32 i32) (result i32)))
+                (import "env" "host_addon_call" (func (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (import "env" "host_log" (func (param i32 i32 i32) (result i32)))
+                (import "env" "host_set_status" (func (param i32 i32) (result i32)))
+                (memory (export "memory") 6)
+                (func (export "kfsw_abi_version") (result i32) (i32.const 0x00010000))
+                {ALLOC_WAT}
+                (func (export "kfsw_init") (result i32) (i32.const 0))
+                (func (export "kfsw_tick") (param i32) (param i32) (result i32) (i32.const 0))
+            )"#
+        );
+
+        let engine = kwasm_engine_new();
+        assert!(!engine.is_null());
+        let mut err = [0 as c_char; 256];
+
+        let wasm_empty = wat::parse_str(&wat_empty).unwrap();
+        let mod_empty = unsafe {
+            kwasm_module_compile(
+                engine,
+                wasm_empty.as_ptr(),
+                wasm_empty.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!mod_empty.is_null());
+
+        let wasm_imports = wat::parse_str(&wat_imports).unwrap();
+        let mod_imports = unsafe {
+            kwasm_module_compile(
+                engine,
+                wasm_imports.as_ptr(),
+                wasm_imports.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!mod_imports.is_null());
+
+        // Null pointer and invalid out_cap/out_ptr combinations.
+        let mut len_out = 999u32;
+        assert_eq!(
+            unsafe { kwasm_module_get_env_imports(ptr::null(), ptr::null_mut(), 0, &mut len_out) },
+            ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { kwasm_module_get_env_imports(mod_imports, ptr::null_mut(), 0, ptr::null_mut()) },
+            ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { kwasm_module_get_env_imports(mod_imports, ptr::null_mut(), 16, &mut len_out) },
+            ERR_INVALID_ARG
+        );
+
+        // Empty env imports: null size query returns ERR_BUFFER_TOO_SMALL with out_len = 0;
+        // non-null buffer returns KWASM_OK with out_len = 0.
+        len_out = 999;
+        assert_eq!(
+            unsafe { kwasm_module_get_env_imports(mod_empty, ptr::null_mut(), 0, &mut len_out) },
+            ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(len_out, 0);
+        let mut one_byte = [0xAAu8; 1];
+        len_out = 999;
+        assert_eq!(
+            unsafe { kwasm_module_get_env_imports(mod_empty, one_byte.as_mut_ptr(), 1, &mut len_out) },
+            KWASM_OK
+        );
+        assert_eq!(len_out, 0);
+
+        // Non-empty env imports: deduplicated and ordered, excluding "other" module.
+        let expected = b"host_log\nhost_addon_call\nhost_set_status";
+        len_out = 0;
+        assert_eq!(
+            unsafe { kwasm_module_get_env_imports(mod_imports, ptr::null_mut(), 0, &mut len_out) },
+            ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(len_out as usize, expected.len());
+
+        let mut too_small = vec![0u8; expected.len() - 1];
+        len_out = 0;
+        assert_eq!(
+            unsafe {
+                kwasm_module_get_env_imports(
+                    mod_imports,
+                    too_small.as_mut_ptr(),
+                    too_small.len() as u32,
+                    &mut len_out,
+                )
+            },
+            ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(len_out as usize, expected.len());
+
+        let mut exact = vec![0u8; expected.len()];
+        len_out = 0;
+        assert_eq!(
+            unsafe {
+                kwasm_module_get_env_imports(
+                    mod_imports,
+                    exact.as_mut_ptr(),
+                    exact.len() as u32,
+                    &mut len_out,
+                )
+            },
+            KWASM_OK
+        );
+        assert_eq!(len_out as usize, expected.len());
+        assert_eq!(exact.as_slice(), expected);
+
+        unsafe {
+            kwasm_module_free(mod_imports);
+            kwasm_module_free(mod_empty);
+            kwasm_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn host_addon_call_forwards_six_args_and_returns_result_verbatim() {
+        struct AddonCtx {
+            captured_args: Vec<u64>,
+            captured_input: Vec<u8>,
+            return_code: i32,
+        }
+
+        unsafe extern "C" fn addon_dispatch(
+            caller: *mut KwasmCaller,
+            user_data: *mut c_void,
+            import_id: u32,
+            args: *const u64,
+            arg_count: u32,
+        ) -> i64 {
+            assert_eq!(import_id, imports::HOST_ADDON_CALL);
+            assert_eq!(arg_count, 6);
+            let ctx = &mut *user_data.cast::<AddonCtx>();
+            let slice = slice::from_raw_parts(args, arg_count as usize);
+            ctx.captured_args = slice.to_vec();
+            let in_ptr = slice[2] as u32;
+            let in_len = slice[3] as usize;
+            let out_ptr = slice[4] as u32;
+            let out_cap = slice[5] as usize;
+
+            let mut in_buf = vec![0u8; in_len];
+            assert_eq!(
+                kwasm_caller_mem_read(caller, in_ptr, in_buf.as_mut_ptr(), in_len),
+                KWASM_OK
+            );
+            ctx.captured_input = in_buf;
+
+            if ctx.return_code > 0 {
+                let reply = b"ADDON_OK";
+                assert!(out_cap >= reply.len());
+                assert_eq!(
+                    kwasm_caller_mem_write(caller, out_ptr, reply.as_ptr(), reply.len()),
+                    KWASM_OK
+                );
+                return reply.len() as i64;
+            }
+            ctx.return_code as i64
+        }
+
+        let wat = format!(
+            r#"
+            (module
+                (import "env" "host_addon_call" (func $addon (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 6)
+                (data (i32.const 64) "PING_ADDON")
+                (func (export "kfsw_abi_version") (result i32) (i32.const 0x00010000))
+                {ALLOC_WAT}
+                (func (export "kfsw_init") (result i32) (i32.const 0))
+                (func (export "kfsw_tick") (param $tlm i32) (param $cmd i32) (result i32)
+                    (local $rc i32)
+                    (local.set $rc
+                        (call $addon
+                            (i32.const 42)
+                            (i32.const 7)
+                            (i32.const 64)
+                            (i32.const 10)
+                            (i32.const 128)
+                            (i32.const 32)))
+                    ;; Stash verbatim rc in cmd.sas_mode (offset 104)
+                    (i32.store (i32.add (local.get $cmd) (i32.const 104)) (local.get $rc))
+                    ;; If positive, copy first 4 reply bytes into cmd.discrete_triggers (offset 44)
+                    (if (i32.gt_s (local.get $rc) (i32.const 0))
+                        (then
+                            (i32.store
+                                (i32.add (local.get $cmd) (i32.const 44))
+                                (i32.load (i32.const 128)))))
+                    (i32.const 0)
+                )
+            )"#
+        );
+
+        let mut ctx = AddonCtx {
+            captured_args: Vec::new(),
+            captured_input: Vec::new(),
+            return_code: 8,
+        };
+        let env = TestEnv::new(&wat, addon_dispatch, (&mut ctx as *mut AddonCtx).cast()).unwrap();
+        let tlm = TelemetryFrame {
+            struct_size: TLM_SIZE,
+            ..Default::default()
+        };
+        let mut cmd = ControlCommand::default();
+        let mut err = [0 as c_char; 256];
+
+        assert_eq!(
+            unsafe {
+                kwasm_tick(env.inst, &tlm, &mut cmd, 50_000, ptr::null_mut(), err.as_mut_ptr(), err.len())
+            },
+            KWASM_OK
+        );
+        assert_eq!(ctx.captured_args, vec![42, 7, 64, 10, 128, 32]);
+        assert_eq!(ctx.captured_input, b"PING_ADDON");
+        assert_eq!(cmd.sas_mode as i32, 8);
+        assert_eq!(cmd.discrete_triggers, u32::from_le_bytes(*b"ADDO"));
+
+        // Negative error codes (e.g. ERR_NOT_FOUND = -3, ERR_CAPABILITY_UNSUPPORTED = -10) are forwarded verbatim.
+        for neg_code in [abi::ERR_NOT_FOUND, abi::ERR_BUFFER_TOO_SMALL, abi::ERR_CAPABILITY_UNSUPPORTED] {
+            ctx.return_code = neg_code;
+            assert_eq!(
+                unsafe {
+                    kwasm_tick(env.inst, &tlm, &mut cmd, 50_000, ptr::null_mut(), err.as_mut_ptr(), err.len())
+                },
+                KWASM_OK
+            );
+            assert_eq!(cmd.sas_mode as i32, neg_code);
+        }
     }
 }

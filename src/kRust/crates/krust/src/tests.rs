@@ -1103,3 +1103,124 @@ fn world_api_bodies_orbit_nodes_warp_targets_vessels_and_vecdraw() {
     drop(kerbin);
     assert_eq!(mock.live_handle_count(), 0);
 }
+
+#[test]
+fn addon_call_mock_dispatch_errors_and_isolation() {
+    use krust_sys::AbiError;
+
+    let mut mock = MockFlightContext::new();
+    let mut out = [0u8; 16];
+
+    // Unregistered addon defaults to Err(AbiError::Unsupported).
+    assert_eq!(
+        mock.addon_call(0x1001, 1, b"ping", &mut out),
+        Err(AbiError::Unsupported)
+    );
+
+    // Register addon 1: echoes op_id (LE u32) + input if buffer is large enough.
+    mock.register_addon_handler(0x1001, |op_id, input, out| {
+        if op_id == 99 {
+            return Err(AbiError::PermissionDenied);
+        }
+        let needed = 4 + input.len();
+        if out.len() < needed {
+            return Err(AbiError::BufferTooSmall);
+        }
+        out[..4].copy_from_slice(&op_id.to_le_bytes());
+        out[4..needed].copy_from_slice(input);
+        Ok(needed)
+    });
+
+    // Register isolated addon 2: transforms input bytes by XOR 0xFF.
+    mock.register_addon_handler(0x2002, |op_id, input, out| {
+        if op_id != 7 {
+            return Err(AbiError::InvalidArg);
+        }
+        if out.len() < input.len() {
+            return Err(AbiError::BufferTooSmall);
+        }
+        for (dst, &src) in out.iter_mut().zip(input.iter()) {
+            *dst = src ^ 0xFF;
+        }
+        Ok(input.len())
+    });
+
+    // Invoke via FlightContext (&mut FlightContext from mock.ctx()).
+    let n1 = mock.ctx().addon_call(0x1001, 42, b"hello", &mut out).unwrap();
+    assert_eq!(n1, 9);
+    assert_eq!(&out[..4], &42u32.to_le_bytes());
+    assert_eq!(&out[4..9], b"hello");
+
+    // Empty input / empty out edge case.
+    let mut empty_out = [];
+    assert_eq!(
+        mock.addon_call(0x2002, 7, &[], &mut empty_out),
+        Ok(0)
+    );
+
+    // Oversized input/output payloads (> 256 KiB scratch limit) return Err(AbiError::InvalidArg).
+    let oversized_in = vec![0u8; 262_145];
+    assert_eq!(
+        mock.addon_call(0x1001, 42, &oversized_in, &mut out),
+        Err(AbiError::InvalidArg)
+    );
+    let mut oversized_out = vec![0u8; 262_145];
+    assert_eq!(
+        mock.addon_call(0x1001, 42, b"ok", &mut oversized_out),
+        Err(AbiError::InvalidArg)
+    );
+
+    // BufferTooSmall and custom AbiError propagation.
+    let mut tiny = [0u8; 4];
+    assert_eq!(
+        mock.addon_call(0x1001, 1, b"abc", &mut tiny),
+        Err(AbiError::BufferTooSmall)
+    );
+    assert_eq!(
+        mock.addon_call(0x1001, 99, b"", &mut out),
+        Err(AbiError::PermissionDenied)
+    );
+
+    // Addon 2 stays isolated from addon 1.
+    let n2 = mock.addon_call(0x2002, 7, &[0x0F, 0xA5], &mut out).unwrap();
+    assert_eq!(n2, 2);
+    assert_eq!(&out[..2], &[0xF0, 0x5A]);
+    assert_eq!(
+        mock.addon_call(0x2002, 8, &[0x01], &mut out),
+        Err(AbiError::InvalidArg)
+    );
+
+    // Overwrite handler for addon 1 and verify new behavior + out-of-bounds return guard.
+    mock.register_addon_handler(0x1001, |op_id, _input, _out| {
+        if op_id == 0 {
+            Ok(999) // Intentionally larger than out.len() -> Err(AbiError::Internal)
+        } else {
+            Err(AbiError::NotFound)
+        }
+    });
+    assert_eq!(
+        mock.addon_call(0x1001, 0, b"", &mut out),
+        Err(AbiError::Internal)
+    );
+    assert_eq!(
+        mock.addon_call(0x1001, 1, b"", &mut out),
+        Err(AbiError::NotFound)
+    );
+
+    // Unregister addon 1 while keeping addon 2 intact.
+    assert!(mock.unregister_addon_handler(0x1001));
+    assert!(!mock.unregister_addon_handler(0x1001));
+    assert_eq!(
+        mock.addon_call(0x1001, 1, b"", &mut out),
+        Err(AbiError::Unsupported)
+    );
+    assert_eq!(mock.addon_call(0x2002, 7, &[0x00], &mut out), Ok(1));
+    assert_eq!(out[0], 0xFF);
+
+    // Clear all remaining handlers.
+    mock.clear_addon_handlers();
+    assert_eq!(
+        mock.addon_call(0x2002, 7, &[0x00], &mut out),
+        Err(AbiError::Unsupported)
+    );
+}

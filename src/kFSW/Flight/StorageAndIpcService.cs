@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Security;
 using System.Text;
+using CommNet;
 using kFSW.Config;
 using kFSW.Core;
 using kFSW.Executive;
@@ -45,6 +47,36 @@ namespace kFSW.Flight
         private byte[] _ipcSenderScratch = new byte[IpcRouter.MaxTagBytes];
         private byte[] _ipcDataScratch = new byte[IpcRouter.DefaultMaxPayloadBytes];
         private readonly byte[] _u32Scratch = new byte[4];
+        private CommPath? _commPathScratch;
+        private bool _loggedCommNetReflectionWarn;
+
+        private delegate bool CommAreConnectedDelegate(CommNetwork network, CommNode nodeA, CommNode nodeB);
+        private delegate bool CommFindPathDelegate(CommNetwork network, CommNode nodeA, CommPath path, CommNode nodeB);
+
+        private static readonly CommAreConnectedDelegate? s_areConnected;
+        private static readonly CommFindPathDelegate? s_findPath;
+        private static readonly string? s_commNetReflectionError;
+
+        static StorageAndIpcService()
+        {
+            s_areConnected = TryCreateCommNetDelegate<CommAreConnectedDelegate>(
+                "AreConnected",
+                new[] { typeof(CommNode), typeof(CommNode) },
+                out string? areConnectedMismatch);
+            s_findPath = TryCreateCommNetDelegate<CommFindPathDelegate>(
+                "FindPath",
+                new[] { typeof(CommNode), typeof(CommPath), typeof(CommNode) },
+                out string? findPathMismatch);
+
+            if (areConnectedMismatch != null || findPathMismatch != null)
+            {
+                s_commNetReflectionError = areConnectedMismatch ?? findPathMismatch;
+            }
+            else if (s_areConnected == null && s_findPath == null)
+            {
+                s_commNetReflectionError = "Neither CommNetwork.AreConnected nor CommNetwork.FindPath could be resolved.";
+            }
+        }
 
         public StorageAndIpcService(
             ModuleKFSWCore core,
@@ -110,6 +142,12 @@ namespace kFSW.Flight
                 return data.Length;
             }
 
+            AbiError commErr = CheckArchiveCommNet(_core.CurrentVessel);
+            if (commErr != AbiError.Ok)
+            {
+                return (long)commErr;
+            }
+
             return ReadArchiveFile(rawPath, memory, outPtr, outCap);
         }
 
@@ -172,6 +210,12 @@ namespace kFSW.Flight
                 return (long)_core.Flash.Write(rawPath, flashPayload);
             }
 
+            AbiError commErr = CheckArchiveCommNet(_core.CurrentVessel);
+            if (commErr != AbiError.Ok)
+            {
+                return (long)commErr;
+            }
+
             return WriteArchiveFile(rawPath, memory, dataPtr, dataLen);
         }
 
@@ -200,6 +244,12 @@ namespace kFSW.Flight
             if (vol == FsVolFlash)
             {
                 return (long)_core.Flash.Delete(rawPath);
+            }
+
+            AbiError commErr = CheckArchiveCommNet(_core.CurrentVessel);
+            if (commErr != AbiError.Ok)
+            {
+                return (long)commErr;
             }
 
             return DeleteArchiveFile(rawPath);
@@ -233,6 +283,12 @@ namespace kFSW.Flight
             }
             else
             {
+                AbiError commErr = CheckArchiveCommNet(_core.CurrentVessel);
+                if (commErr != AbiError.Ok)
+                {
+                    return (long)commErr;
+                }
+
                 AbiError listErr = TryBuildArchiveListJson(out json);
                 if (listErr != AbiError.Ok)
                 {
@@ -308,7 +364,15 @@ namespace kFSW.Flight
                 }
             }
 
-            return (long)router.Send(_core.IpcCoreId, targetTag, channel, payload, CanReachVessel);
+            return (long)router.Send(
+                _core.IpcCoreId,
+                targetTag,
+                channel,
+                payload,
+                0,
+                payload.Length,
+                CheckIpcVesselAccess,
+                out _);
         }
 
         public long HandleIpcRecv(IKwasmCallerMemory memory, ref KwasmCallArgs args)
@@ -493,15 +557,33 @@ namespace kFSW.Flight
             return rc;
         }
 
+        public static AbiError CheckArchiveCommNet(Vessel? vessel)
+        {
+            bool commNetEnabled = KFSWGameParameters.IsKspCommNetEnabled && KFSWGameParameters.EnforceCommNetForArchive;
+            if (!commNetEnabled)
+            {
+                return AbiError.Ok;
+            }
+
+            return CommNetPolicy.CheckArchiveAccess(commNetEnabled, IsVesselConnectedHome(vessel));
+        }
+
         public static bool TryListArchiveForTerminal(
             out string archiveDirectory,
             out IReadOnlyList<ArchiveEntry> entries,
             out string error,
-            string? archiveDirectoryOverride = null)
+            string? archiveDirectoryOverride = null,
+            Vessel? vessel = null)
         {
             archiveDirectory = string.Empty;
             entries = Array.Empty<ArchiveEntry>();
             error = string.Empty;
+
+            if (CheckArchiveCommNet(vessel ?? FlightGlobals.ActiveVessel) == AbiError.NoCommNet)
+            {
+                error = "ERR_NO_COMMNET: Archive is unreachable (no CommNet connection to KSC).";
+                return false;
+            }
 
             try
             {
@@ -537,10 +619,17 @@ namespace kFSW.Flight
             string rawPath,
             out byte[] data,
             out string error,
-            string? archiveDirectoryOverride = null)
+            string? archiveDirectoryOverride = null,
+            Vessel? vessel = null)
         {
             data = Array.Empty<byte>();
             error = string.Empty;
+
+            if (CheckArchiveCommNet(vessel ?? FlightGlobals.ActiveVessel) == AbiError.NoCommNet)
+            {
+                error = "ERR_NO_COMMNET: Archive is unreachable (no CommNet connection to KSC).";
+                return false;
+            }
 
             try
             {
@@ -1403,21 +1492,160 @@ namespace kFSW.Flight
             sb.Append('"');
         }
 
-        private static bool CanReachVessel(Guid a, Guid b)
+        private AbiError CheckIpcVesselAccess(Guid srcId, Guid dstId)
         {
-            if (a == Guid.Empty || b == Guid.Empty)
+            if (srcId == Guid.Empty || dstId == Guid.Empty)
+            {
+                return AbiError.NotFound;
+            }
+
+            if (srcId == dstId)
+            {
+                return AbiError.Ok;
+            }
+
+            bool hasIpcRadio = (_core.EffectiveCapabilities & KfswCapabilities.IpcRadio) != 0;
+            if (!hasIpcRadio)
+            {
+                return AbiError.CapabilityUnsupported;
+            }
+
+            Vessel? vesselA = FindVessel(srcId);
+            Vessel? vesselB = FindVessel(dstId);
+            if (vesselA == null || vesselB == null || !vesselA.loaded || !vesselB.loaded)
+            {
+                return AbiError.NotFound;
+            }
+
+            bool commNetEnabled = KFSWGameParameters.IsKspCommNetEnabled && KFSWGameParameters.EnforceCommNetForRadioIpc;
+            bool sourceConnectedHome = commNetEnabled && IsVesselConnectedHome(vesselA);
+            bool targetConnectedHome = commNetEnabled && IsVesselConnectedHome(vesselB);
+            // Note: HasCommNetLink accepts both direct and multi-hop relay CommNet paths.
+            bool hasCommNetLink = commNetEnabled && HasCommNetLink(vesselA, vesselB);
+
+            return CommNetPolicy.CheckIpcSend(
+                isSameVessel: false,
+                hasIpcRadioCapability: hasIpcRadio,
+                commNetEnabled: commNetEnabled,
+                sourceConnectedHome: sourceConnectedHome,
+                targetConnectedHome: targetConnectedHome,
+                hasDirectLink: hasCommNetLink);
+        }
+
+        private static bool IsVesselConnectedHome(Vessel? vessel)
+        {
+            if (vessel == null || vessel.connection == null)
             {
                 return false;
             }
 
-            if (a == b)
+            return vessel.connection.IsConnectedHome;
+        }
+
+        /// <summary>
+        /// Returns <c>true</c> if CommNet reports an active link (including multi-hop relay paths via
+        /// <c>CommNetwork.AreConnected</c> or <c>CommNetwork.FindPath</c>) between <paramref name="vesselA"/>
+        /// and <paramref name="vesselB"/>.
+        /// </summary>
+        private bool HasCommNetLink(Vessel vesselA, Vessel vesselB)
+        {
+            if (s_commNetReflectionError != null)
             {
-                return true;
+                LogCommNetWarningOnce(s_commNetReflectionError);
             }
 
-            Vessel? vesselA = FindVessel(a);
-            Vessel? vesselB = FindVessel(b);
-            return vesselA != null && vesselB != null && vesselA.loaded && vesselB.loaded;
+            if (s_areConnected == null && s_findPath == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                CommNetNetwork? network = CommNetNetwork.Instance;
+                CommNetwork? commNet = network != null ? network.CommNet : null;
+                CommNode? nodeA = vesselA.connection != null ? vesselA.connection.Comm : null;
+                CommNode? nodeB = vesselB.connection != null ? vesselB.connection.Comm : null;
+                if (commNet == null || nodeA == null || nodeB == null)
+                {
+                    return false;
+                }
+
+                if (s_areConnected != null && s_areConnected(commNet, nodeA, nodeB))
+                {
+                    return true;
+                }
+
+                if (s_findPath != null)
+                {
+                    CommPath path = _commPathScratch ??= new CommPath();
+                    path.Clear();
+                    try
+                    {
+                        if (s_findPath(commNet, nodeA, path, nodeB))
+                        {
+                            return path.Count > 0 || ReferenceEquals(nodeA, nodeB);
+                        }
+                    }
+                    finally
+                    {
+                        path.Clear();
+                    }
+                }
+
+                return false;
+            }
+            catch (Exception ex)
+            {
+                LogCommNetWarningOnce($"CommNet link check failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private void LogCommNetWarningOnce(string message)
+        {
+            if (_loggedCommNetReflectionWarn)
+            {
+                return;
+            }
+
+            _loggedCommNetReflectionWarn = true;
+            _core.LogBuffer.Add(LogLevel.Warn, message, _core.CurrentMet);
+            UnityEngine.Debug.LogWarning("[kFSW] StorageAndIpcService: " + message);
+        }
+
+        private static TDelegate? TryCreateCommNetDelegate<TDelegate>(
+            string methodName,
+            Type[] paramTypes,
+            out string? mismatchWarning)
+            where TDelegate : Delegate
+        {
+            mismatchWarning = null;
+            MethodInfo? method = typeof(CommNetwork).GetMethod(
+                methodName,
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                paramTypes,
+                null);
+            if (method == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (Delegate.CreateDelegate(typeof(TDelegate), null, method, throwOnBindFailure: false) is TDelegate bound)
+                {
+                    return bound;
+                }
+
+                mismatchWarning = $"CommNetwork.{methodName} signature mismatch (return type={method.ReturnType.Name}).";
+                return null;
+            }
+            catch (Exception ex)
+            {
+                mismatchWarning = $"CommNetwork.{methodName} delegate binding failed: {ex.Message}";
+                return null;
+            }
         }
 
         private static Vessel? FindVessel(Guid id)

@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "GameData/**"
+      - "scripts/**"
+      - ".github/workflows/ci.yml"
+      - "kFSW.sln"
+      - "Directory.Build.props"
+  pull_request:
+    paths:
+      - "src/**"
+      - "GameData/**"
+      - "scripts/**"
+      - ".github/workflows/ci.yml"
+      - "kFSW.sln"
+      - "Directory.Build.props"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-native:
+    name: Native Runtime (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib_name: kwasm_native.dll
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            lib_name: libkwasm_native.so
+          # KSP 1.12.5 runs as an x86_64 binary under Rosetta 2 on Apple Silicon,
+          # so macOS builds MUST target x86_64-apple-darwin.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            lib_name: libkwasm_native.dylib
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run kwasm_native unit tests (host)
+        working-directory: src/kWASM.Native
+        run: cargo test --locked
+
+      - name: Build kwasm_native release (${{ matrix.target }})
+        working-directory: src/kWASM.Native
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify macOS x86_64 architecture
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DYLIB="src/kWASM.Native/target/${{ matrix.target }}/release/${{ matrix.lib_name }}"
+          file "${DYLIB}"
+          lipo -info "${DYLIB}"
+          lipo -info "${DYLIB}" | grep -q "x86_64"
+
+      - name: Stage native artifact (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/PluginData/x86_64
+          cp "src/kWASM.Native/target/${{ matrix.target }}/release/${{ matrix.lib_name }}" \
+             "dist/PluginData/x86_64/${{ matrix.lib_name }}"
+
+      - name: Stage native artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\PluginData\x86_64" | Out-Null
+          Copy-Item "src\kWASM.Native\target\${{ matrix.target }}\release\${{ matrix.lib_name }}" `
+                    "dist\PluginData\x86_64\${{ matrix.lib_name }}" -Force
+
+      - name: Upload native runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwasm-native-${{ matrix.target }}
+          path: dist/PluginData/x86_64/${{ matrix.lib_name }}
+          if-no-files-found: error
+
+  test-krust:
+    name: kRust SDK & Examples
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain + wasm32-unknown-unknown
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Run kRust workspace tests
+        working-directory: src/kRust
+        run: cargo test --workspace --locked
+
+      - name: Check krust no_std + alloc (minimal & postcard) on wasm32-unknown-unknown
+        working-directory: src/kRust
+        run: |
+          set -euo pipefail
+          cargo check -p krust --locked --target wasm32-unknown-unknown --no-default-features
+          cargo check -p krust --locked --target wasm32-unknown-unknown --no-default-features --features postcard
+
+      - name: Check kRust workspace on wasm32-unknown-unknown
+        working-directory: src/kRust
+        run: cargo check --workspace --locked --target wasm32-unknown-unknown
+
+  test-dotnet:
+    name: kWASM Managed & Test Suite (${{ matrix.os }})
+    needs: build-native
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      # kWASM.csproj looks for kwasm_native binaries in $(KwasmNativeReleaseDir),
+      # which defaults to src/kWASM.Native/target/release.
+      - name: Download native runtime into KwasmNativeReleaseDir
+        uses: actions/download-artifact@v4
+        with:
+          name: kwasm-native-${{ matrix.target }}
+          path: src/kWASM.Native/target/release
+
+      # Note: src/kFSW/kFSW.csproj (and kFSW.sln as a whole) is intentionally not built
+      # in CI because it references proprietary KSP 1.12.5 Managed DLLs (Assembly-CSharp.dll
+      # and UnityEngine*.dll in $(KspManagedDir)) that are not redistributed in this repo.
+      # kWASM.csproj references Microsoft.NETFramework.ReferenceAssemblies so net472 + net8.0
+      # both build cleanly on Windows and Linux.
+      - name: Build kWASM (net472 & net8.0)
+        run: dotnet build src/kWASM/kWASM.csproj -c Release -p:DeployToKsp=false
+
+      - name: Build kWASM.Tests
+        run: dotnet build src/kWASM.Tests/kWASM.Tests.csproj -c Release
+
+      - name: Run kWASM.Tests
+        run: dotnet test src/kWASM.Tests/kWASM.Tests.csproj -c Release --no-build --verbosity normal

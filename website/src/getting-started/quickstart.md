@@ -4,10 +4,12 @@ You can fly your first WebAssembly flight program in under a minute using the pr
 
 ## Step 1: Attach a kFSW Flight Computer in the VAB
 
-kFSW provides two standalone Flight Computer parts under the **Control** category (stock pods and probe cores are never modified):
+kFSW provides four standalone Flight Computer parts across three Career tiers under the **Control** category (stock pods and probe cores are never modified). For your first flight, either Tier 1 starter core works out of the box:
 
-- **`kFSW-125 Inline Flight Computer`** (`kfsw_core_125`) — 1.25 m inline stack avionics ring (`0.08 t`).
-- **`kFSW-R Radial Flight Computer`** (`kfsw_core_radial`) — Compact surface-mounted avionics unit (`0.02 t`).
+- **`kFSW-125 Inline Flight Computer`** (`kfsw_core_125`) — Tier 1, 1.25 m inline stack avionics ring (`0.08 t`, `512 KiB` Flash, `100,000` cycles/tick).
+- **`kFSW-R Radial Flight Computer`** (`kfsw_core_radial`) — Tier 1, compact surface-mounted avionics unit (`0.02 t`, `512 KiB` Flash, `100,000` cycles/tick).
+
+*(Higher-tier parts—`kFSW-250` (`kfsw_core_t2_125`) and `kFSW-900` (`kfsw_core_t3_250`)—scale up Flash storage, `cyclesPerTick` ceilings, and unlocked capabilities; see [Flight Computer Parts](../in-game/parts.md).)*
 
 1. Build any simple Kerbin rocket (or load a stock rocket) in the VAB.
 2. Attach either `kFSW-125 Inline Flight Computer` or `kFSW-R Radial Flight Computer`.

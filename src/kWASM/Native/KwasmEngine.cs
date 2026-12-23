@@ -104,7 +104,7 @@ namespace kWASM.Native
                     throw new KwasmException(KwasmStatus.ErrInvalidArg, message);
                 }
 
-                return new KwasmModule(rawModule, _functions.ModuleFree);
+                return new KwasmModule(rawModule, _functions.ModuleFree, _functions.ModuleGetEnvImports);
             }
             finally
             {
